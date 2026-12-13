@@ -28,11 +28,38 @@ def _forward_logging():
     log.propagate = False
 
 
+def _dump_tasks():
+    """Debug aid: on SIGUSR1, log every asyncio task and where it is waiting."""
+    import asyncio
+    import io
+    import time
+
+    loop = asyncio.get_running_loop()
+    lines = [f"task dump: loop.time={loop.time():.1f} monotonic={time.monotonic():.1f} "
+             f"timers={len(getattr(loop, '_scheduled', []))}"]
+    for t in asyncio.all_tasks(loop):
+        buf = io.StringIO()
+        t.print_stack(limit=20, file=buf)
+        lines.append(f"--- {t.get_name()} done={t.done()}\n{buf.getvalue().rstrip()}")
+    decky.logger.warning("\n".join(lines))
+
+
+def _install_debug_signal():
+    import asyncio
+    import signal
+
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, _dump_tasks)
+    except (NotImplementedError, RuntimeError, ValueError) as e:
+        decky.logger.info("SIGUSR1 task dump unavailable: %s", e)
+
+
 class Plugin:
     controller = None
 
     async def _main(self):
         _forward_logging()
+        _install_debug_signal()
         os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
 
         async def emit(state):
