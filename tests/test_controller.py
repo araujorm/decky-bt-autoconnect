@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 
 import pytest
 
@@ -1519,22 +1520,60 @@ async def _mixed_slow(env, delay):
     return t0
 
 
-@pytest.mark.parametrize("delay", [5.0, 15.0])
+def _overlap(spans, a, b):
+    return sum(max(0.0, min(e, b) - max(s, a)) for s, e in spans)
+
+
+@pytest.mark.parametrize("delay", [5.0, 8.0, 9.9, 15.0])
 async def test_slow_direct_attempts_do_not_starve_discovery(env, delay):
     t0 = await _mixed_slow(env, delay)
     spans = on_phases(env.bus, env.clock.t)
+    times = env.bus.connect_times
     # discovery starts right away (direct attempts wait for the off phase)
     assert spans and spans[0][0] == t0
-    # every on phase of the window gets discovery for most of its 10 s
+    # direct attempts only start in the first 2 s of an off phase, at most one
+    # per off phase, one at a time
+    offs = [math.floor((start - t0) / 20) for _, start, _ in times]
+    for mac, start, end in times:
+        assert 10 <= (start - t0) % 20 <= 12, (mac, start - t0)
+    assert len(offs) == len(set(offs))
+    assert env.bus.max_in_flight == 1
+    # The only radio time an attempt can take from an on phase is the tail of
+    # an attempt that started in the previous off-phase slack (it began at most
+    # 12 s before the on phase and runs for `delay`). So: an on phase whose
+    # start is not inside an attempt gets at least 9 s of discovery (10 s here,
+    # the fake loop has no latency), and one whose start is inside an attempt
+    # gets discovery from the end of that attempt to the end of the on phase.
     for k in range(6):
         on_start, on_end = t0 + 20 * k, t0 + 20 * k + 10
-        covered = sum(max(0.0, min(e, on_end) - max(s, on_start)) for s, e in spans)
-        assert covered >= 5.0, (k, covered, spans)
-    # direct attempts only start in the off phase, one at a time
-    for mac, start, end in env.bus.connect_times:
-        assert (start - t0) % 20 >= 10, (mac, start - t0)
-    assert env.bus.max_in_flight == 1
-    assert {m for m, _, _ in env.bus.connect_times} == {A, C}
+        covered = _overlap(spans, on_start, on_end)
+        running = [e for _, s, e in times if s < on_start < e]
+        if not running:
+            assert covered >= 9.0, (k, covered, spans)
+        else:
+            assert covered >= on_end - running[0] - 1e-6, (k, covered, spans)
+    # fairness: the two direct targets alternate, one per off phase
+    macs = [m for m, _, _ in times]
+    # one per off phase; a 15 s attempt started at 110 is still running at 120
+    # and not recorded yet
+    assert len(macs) == (5 if delay > 10 else 6)
+    assert all(a != b for a, b in zip(macs, macs[1:])), macs
+    assert {A, C} == set(macs)
+
+
+async def test_three_direct_targets_round_robin_in_mixed_window(env):
+    c = env.make([dev(A, "Headphones"), dev(B, "Speaker", OTHER), dev(C, "Earbuds"),
+                  dev(E, "Buds")],
+                 settings=Settings(devices={A: marked(), C: marked(), E: marked(),
+                                            B: scanned()}))
+    env.bus.connect_delay = 3.0
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 100
+    await c.start()
+    await settle()
+    await env.clock.advance(120)
+    macs = [m for m, _, _ in env.bus.connect_times]
+    assert len(macs) == 6
+    assert sorted(macs[:3]) == sorted([A, C, E]) and macs[3:] == macs[:3]
 
 
 async def test_seen_during_mixed_slow_window_connects_pairing_only(env):

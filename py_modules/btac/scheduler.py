@@ -2,14 +2,20 @@
 
 Two kinds of target:
 - direct (the default): the controller pages the device by address
-  (Device1.Connect) without any discovery. Inside a window there is one
-  attempt per duty cycle (at the start of the cycle, or as soon as the
-  controller is free), at least one cycle apart per device, until connected
-  or the window ends; failures do not use up anything. A periodic "burst" of
-  a direct target is one attempt. While pairing_only targets are being
-  searched for, direct attempts only start in the off phase of the cycle and
-  wait for a periodic discovery burst to end, so the radio time of discovery
-  is not eaten by pages (the controller stops discovery during an attempt).
+  (Device1.Connect) without any discovery, one attempt at a time. Inside a
+  window a device is due as soon as the window opens and then again one
+  duty cycle (20 s) after its last attempt, until connected or the window
+  ends; failures do not use up anything. A periodic "burst" of a direct
+  target is one attempt, under the same rules (it also waits one cycle
+  after the last attempt of any kind on the device).
+  Mixed mode (a window is also searching for pairing_only targets): direct
+  attempts (window or periodic) may only start in the first
+  `direct_slack` seconds of the off phase, and at most one per off phase
+  (the least recently tried device first); the others wait for a later off
+  phase. A running periodic discovery burst holds all direct attempts until
+  it ends. This way pages do not eat the radio time of discovery (the
+  controller stops discovery during an attempt): only the tail of an attempt
+  longer than the off phase reaches into the next on phase.
 - pairing_only: the old behaviour. Discovery runs in the on-phase of the duty
   cycle (or during a periodic burst) and the device is connected only after
   it is seen, with at most `max_attempts` per window/burst.
@@ -54,8 +60,11 @@ def _scanned(devices: dict[str, DeviceCfg]) -> set[str]:
 
 class Scheduler:
     def __init__(self, burst_on: float = 10.0, burst_off: float = 10.0,
-                 periodic_burst: float = 12.0, max_attempts: int = 3):
+                 periodic_burst: float = 12.0, max_attempts: int = 3,
+                 direct_slack: float = 2.0):
         self.burst_on = burst_on
+        # mixed mode: a direct attempt may only start this long into the off phase
+        self.direct_slack = direct_slack
         self.burst_off = burst_off
         self.periodic_burst = periodic_burst
         self.max_attempts = max_attempts
@@ -175,7 +184,8 @@ class Scheduler:
 
         if not self._game:
             due_now = {m for m, t in due.items() if now >= t}
-            # periodic direct targets: one attempt each, not held back by a burst
+            # periodic direct targets: one attempt each, gated like window
+            # attempts below (spacing, off-phase slack, burst)
             for m in due_now - scanned:
                 self._periodic_direct.add(m)
                 self._since[m] = now
@@ -198,6 +208,7 @@ class Scheduler:
         discover = False
         wakes: list[float] = []
         window_ends_at = None
+        scanning = False
         if w is not None:
             active = w.targets.keys() - done
             targets |= active
@@ -205,6 +216,7 @@ class Scheduler:
             k = math.floor((now - w.start) / cycle)
             cycle_start = w.start + k * cycle
             if active & scanned:
+                scanning = True
                 scan |= active & scanned
                 if now - cycle_start < self.burst_on:
                     discover = True
@@ -212,22 +224,23 @@ class Scheduler:
                 else:
                     boundary = cycle_start + cycle
                 wakes.append(min(boundary, w.end))
-            for m in active - scanned:
-                t = self._next_direct(w, m, now, bool(active & scanned))
-                if t <= now:
-                    direct_due.add(m)
-                else:
-                    wakes.append(min(t, w.end))
             wakes.append(w.end)
             window_ends_at = w.end
+        pending = self._periodic_direct - connected
+        targets |= pending
+        candidates = pending | (active - scanned if w is not None else set())
+        for m in candidates:
+            t = self._next_direct(w if scanning else None, m, now)
+            if t <= now:
+                direct_due.add(m)
+            else:
+                # a window-only target is not attempted after the window ends
+                wakes.append(t if m in pending else min(t, w.end))
         if self._burst_end is not None:
             scan |= self._burst_targets - done
             targets |= self._burst_targets - done
             discover = True
             wakes.append(self._burst_end)
-        pending = self._periodic_direct - connected
-        direct_due |= pending
-        targets |= pending
         if self._burst_end is not None:
             # a discovery burst is running: direct attempts wait for its end
             direct_due = set()
@@ -238,23 +251,26 @@ class Scheduler:
         return Plan(discover, frozenset(targets), min(wakes) if wakes else None,
                     window_ends_at, frozenset(direct_due))
 
-    def _next_direct(self, w: _Window, mac: str, now: float, scanning: bool) -> float:
-        """Earliest time at which a direct attempt on `mac` is allowed in window `w`.
+    def _next_direct(self, w: _Window | None, mac: str, now: float) -> float:
+        """Earliest time at which a direct attempt on `mac` may start.
 
-        At most one attempt per cycle and at least one cycle between attempts on
-        the same device; with pairing_only targets in the window, only in the
-        off phase (the on phase belongs to discovery).
+        Always at least one cycle after the last attempt on the device. `w` is
+        given only in mixed mode (the window is searching for pairing_only
+        targets): then the attempt must also start within `direct_slack` of
+        the start of an off phase, and only if no direct attempt started in
+        that off phase yet.
         """
         cycle = self.burst_on + self.burst_off
-        offset = self.burst_on if scanning else 0.0
-        last = self._last_try.get(mac, -math.inf)
-        t = max(now, last + cycle)
-        k = math.floor((t - w.start) / cycle)
-        allowed = w.start + k * cycle + offset
-        if t < allowed:
-            t = allowed
-        if last >= allowed:  # already tried in this cycle
-            t = allowed + cycle
+        t = max(now, self._last_try.get(mac, -math.inf) + cycle)
+        if w is None:
+            return t
+        latest = max(self._last_try.values(), default=-math.inf)
+        off = w.start + math.floor((t - w.start) / cycle) * cycle + self.burst_on
+        if t >= off + self.direct_slack:
+            off += cycle  # missed this off phase's slack: the next one
+        t = max(t, off)
+        if latest >= off:
+            t = off + cycle  # this off phase already had its attempt
         return t
 
     def _exhausted(self, scanned: set[str]) -> set[str]:

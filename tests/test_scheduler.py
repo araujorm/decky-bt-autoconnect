@@ -475,7 +475,8 @@ def test_mixed_direct_and_pairing_only():
     for _ in range(3):
         assert s.may_connect(B)
     p = s.plan(31, d, set())
-    # B used up its attempts: discovery stops, A goes back to the cycle start
+    # B used up its attempts: discovery stops, A is no longer held for the
+    # off phase, only by its spacing from the last attempt
     assert not p.discover and p.direct_due == frozenset() and p.window_ends_at == 120
     assert p.wake_at == 50  # one cycle after its last attempt (30)
     assert s.plan(50, d, set()).direct_due == {A}
@@ -527,3 +528,109 @@ def test_direct_periodic_not_held_without_burst():
     assert not s.plan(252, d, set()).discover  # B's second burst is over
     p = s.plan(300, d, set())
     assert p.direct_due == {A} and not p.discover
+
+
+# --- mixed mode: direct attempts only in the off-phase slack, one per off phase ---
+
+
+def mixed():
+    return {A: DeviceCfg(autoconnect=True), C: DeviceCfg(autoconnect=True),
+            B: DeviceCfg(autoconnect=True, pairing_only=True)}
+
+
+def test_mixed_one_direct_attempt_per_off_phase_round_robin():
+    d = mixed()
+    s = Scheduler()
+    s.open_window("startup", 0, 120, d)
+    tried = []
+    for k in range(6):
+        off = 20 * k + 10
+        p = s.plan(off, d, set())
+        assert not p.discover and p.direct_due, k
+        mac = s.direct_order(p.direct_due)[0]
+        s.attempted(mac, off)
+        tried.append(mac)
+        # a fast failure: the other due target still waits for the next off phase
+        p = s.plan(off + 1, d, set())
+        assert p.direct_due == frozenset() and p.wake_at == off + 10, k
+    assert tried == [A, C, A, C, A, C]
+
+
+def test_mixed_direct_attempt_not_started_after_off_phase_slack():
+    d = mixed()
+    s = Scheduler()
+    s.open_window("startup", 0, 120, d)
+    assert s.plan(11.9, d, set()).direct_due == {A, C}
+    # the loop was busy until 12.5: too late in the off phase, wait for the next one
+    p = s.plan(12.5, d, set())
+    assert p.direct_due == frozenset() and not p.discover and p.wake_at == 20
+    p = s.plan(20, d, set())
+    assert p.discover and p.direct_due == frozenset() and p.wake_at == 30
+    assert s.plan(30, d, set()).direct_due == {A, C}
+
+
+def test_mixed_spacing_pushes_attempt_to_a_later_off_phase():
+    d = mixed()
+    s = Scheduler()
+    s.open_window("startup", 0, 120, d)
+    s.attempted(A, 11.5)  # late, but inside the slack
+    # next off phase starts at 30, A is allowed again only at 31.5 (in the slack)
+    assert s.plan(30, d, set()).direct_due == {C}
+    assert s.plan(31.5, d, set()).direct_due == {A, C}
+    s.attempted(C, 31.5)
+    assert s.plan(32, d, set()).direct_due == frozenset()
+
+
+def test_mixed_periodic_direct_waits_for_off_phase():
+    # window opened at 55 for pairing_only B; periodic direct C becomes due at 60
+    d = {B: DeviceCfg(autoconnect=True, on_resume=True, pairing_only=True),
+         C: DeviceCfg(autoconnect=True, on_resume=False, periodic=True, interval_min=1)}
+    s = Scheduler()
+    s.plan(0, d, set())
+    assert s.open_window("resume", 55, 120, d)
+    p = s.plan(55, d, set())
+    assert p.discover and p.direct_due == frozenset()
+    p = s.plan(60, d, set())
+    assert p.discover and p.direct_due == frozenset() and p.wake_at == 65
+    p = s.plan(65, d, set())
+    assert not p.discover and p.direct_due == {C}
+    s.attempted(C, 65)
+    assert s.plan(66, d, set()).direct_due == frozenset()
+
+
+def test_periodic_direct_keeps_spacing_from_window_attempt():
+    # A is a window target and periodic: tried at 45, periodic due at 60 in the
+    # on phase 55-65 and only 15 s later; it waits for the off phase at 65
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=1),
+         B: DeviceCfg(autoconnect=True, pairing_only=True)}
+    s = Scheduler()
+    s.plan(0, d, set())
+    s.attempted(A, 45)
+    s.open_window("startup", 55, 120, d)
+    p = s.plan(60, d, set())
+    assert p.discover and p.direct_due == frozenset() and p.wake_at == 65
+    assert s.plan(65, d, set()).direct_due == {A}
+
+
+def test_periodic_direct_spacing_past_slack_waits_next_off_phase():
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=1),
+         B: DeviceCfg(autoconnect=True, pairing_only=True)}
+    s = Scheduler()
+    s.plan(0, d, set())
+    s.attempted(A, 50)
+    s.open_window("startup", 55, 120, d)
+    p = s.plan(65, d, set())  # A allowed only at 70, after the slack (65-67)
+    assert p.direct_due == frozenset() and p.wake_at == 75
+    assert s.plan(85, d, set()).direct_due == {A}
+
+
+def test_periodic_direct_only_keeps_spacing():
+    # no pairing_only targets: a periodic attempt still waits 20 s after the
+    # last attempt on the device
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=1)}
+    s = Scheduler()
+    s.plan(0, d, set())
+    s.attempted(A, 50)
+    p = s.plan(60, d, set())
+    assert p.direct_due == frozenset() and p.wake_at == 70
+    assert s.plan(70, d, set()).direct_due == {A}

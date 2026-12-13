@@ -15,7 +15,7 @@ Upgrading from an earlier version: devices already marked for autoconnect now co
 ## Features
 
 - Per-device options: autoconnect, connect on resume, optional periodic search, and "Only when in pairing mode".
-- A search window (60, 120 or 300 s) opens on Steam start, on resume from suspend, and on demand with "Search now". During the window each device is tried once every 20 s until it connects or the window ends (direct connect), or a discovery runs in 10 s on / 10 s off cycles (pairing mode only devices). When both kinds are searched for, direct attempts wait for the off phase so they do not take radio time from the discovery.
+- A search window (60, 120 or 300 s) opens on Steam start, on resume from suspend, and on demand with "Search now". During the window each device is tried once every 20 s until it connects or the window ends (direct connect), or a discovery runs in 10 s on / 10 s off cycles (pairing mode only devices). When both kinds are searched for, a direct attempt only starts at the beginning of an off phase, one device per off phase (taking turns), so it does not take radio time from the discovery.
 - Optional periodic search per device, with a configurable interval (1 to 15 min): one direct connect attempt, or a short discovery for pairing mode only devices.
 - Game-aware: while a game is running and a Bluetooth input device (gamepad, keyboard) is connected, automatic searching is paused. "Search now" still works.
 - Audio devices: choose the profile / codec (any PipeWire card profile reported by pactl) that is applied after connecting.
