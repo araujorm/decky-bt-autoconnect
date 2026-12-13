@@ -16,6 +16,10 @@ Design:
   the plugin's own discovery.
 - The loop sleeps until `plan.wake_at` or until woken (asyncio.Event), using
   the injected `sleep`, so tests can advance a fake clock.
+- Nothing the loop awaits may block it for long: state is sent to the frontend
+  by a separate emitter task (latest state only, each send bounded), a direct
+  attempt as a whole is bounded, and a watchdog logs where the loop is stuck
+  if one iteration still runs for too long.
 """
 from __future__ import annotations
 
@@ -23,6 +27,7 @@ import asyncio
 import contextlib
 import logging
 import math
+import os
 import time
 from typing import Any, Awaitable, Callable
 
@@ -43,6 +48,14 @@ CONNECT_TIMEOUT = 30.0
 # it does not cancel BlueZ's Connect, so a slow profile setup may still
 # complete after it, and the next attempt may get InProgress.
 DIRECT_CONNECT_TIMEOUT = 15.0
+# controller-level bound of a whole direct attempt (device lookup + Connect)
+DIRECT_ATTEMPT_TIMEOUT = DIRECT_CONNECT_TIMEOUT + 5.0
+# a state emit to the frontend that takes longer than this is abandoned
+EMIT_TIMEOUT = 5.0
+# one loop iteration running longer than this is logged as a stall (again
+# every STALL_THRESHOLD_S while it lasts); checked every WATCHDOG_INTERVAL_S
+STALL_THRESHOLD_S = 30.0
+WATCHDOG_INTERVAL_S = 5.0
 REOPEN_DELAY = 5.0
 # Consecutive failures when reopening (bus or unexpected): 5, 10, 20, 40, 60, 60... s
 UNEXPECTED_DELAY_MAX = 60.0
@@ -56,6 +69,34 @@ DEVICE_KEYS = ("autoconnect", "on_resume", "periodic", "interval_min", "profile"
 _IDLE = Plan(False, frozenset(), None, None)
 
 
+def describe_await_chain(task: asyncio.Task) -> str:
+    """Where a suspended task is waiting, outermost first: "file:line func > ...".
+
+    Task.get_stack() only returns the outermost frame of a suspended
+    coroutine, so follow the cr_await chain instead.
+    """
+    parts = []
+    obj = task.get_coro()
+    for _ in range(64):  # guard against odd cycles
+        frame = (getattr(obj, "cr_frame", None) or getattr(obj, "ag_frame", None)
+                 or getattr(obj, "gi_frame", None))
+        if frame is None:
+            break
+        code = frame.f_code
+        parts.append(f"{os.path.basename(code.co_filename)}:{frame.f_lineno} "
+                     f"{code.co_name}")
+        nxt = (getattr(obj, "cr_await", None) or getattr(obj, "ag_await", None)
+               or getattr(obj, "gi_yieldfrom", None))
+        if nxt is None:
+            break
+        if not (hasattr(nxt, "cr_frame") or hasattr(nxt, "ag_frame")
+                or hasattr(nxt, "gi_frame")):
+            parts.append(f"<{type(nxt).__name__}>")
+            break
+        obj = nxt
+    return " > ".join(parts) or "<unknown>"
+
+
 def unexpected_delays(n: int) -> list[float]:
     """The first n backoff delays for unexpected errors."""
     out, d = [], REOPEN_DELAY
@@ -63,6 +104,12 @@ def unexpected_delays(n: int) -> list[float]:
         out.append(d)
         d = min(d * 2, UNEXPECTED_DELAY_MAX)
     return out
+
+
+def _consume(t: asyncio.Future) -> None:
+    # retrieve the outcome of an abandoned future so asyncio does not warn
+    if not t.cancelled():
+        t.exception()
 
 
 class _Recover(Exception):
@@ -107,6 +154,13 @@ class Controller:
         # bumped on every event-driven change that a snapshot in progress may not see
         self._gen = 0
         self._logged_burst: tuple[float, frozenset[str]] | None = None
+        # emitter: sends the latest state to the frontend off the loop's path
+        self._emitter: asyncio.Task | None = None
+        self._emit_kick = asyncio.Event()
+        self._emit_stalled = False
+        # watchdog: when the current loop iteration started (None while idle)
+        self._iter_started: float | None = None
+        self._iter_seq = 0
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -120,7 +174,8 @@ class Controller:
 
     async def stop(self) -> None:
         task, self._task = self._task, None
-        tasks = [t for t in [task, *self._bg] if t is not None]
+        emitter, self._emitter = self._emitter, None
+        tasks = [t for t in [task, emitter, *self._bg] if t is not None]
         for t in tasks:
             t.cancel()
         for t in tasks:
@@ -246,14 +301,62 @@ class Controller:
         }
 
     async def _emit_if_changed(self) -> None:
+        """Queue the state for the frontend if it changed; never waits for the send."""
         st = self._state()
         if st == self._last_state:
             return
         self._last_state = st
+        self._emit_kick.set()
+        if self._emitter is None or self._emitter.done():
+            self._emitter = asyncio.create_task(self._emitter_loop())
+        # let the emitter start the send now, so states go out in order
+        await asyncio.sleep(0)
+
+    async def _emitter_loop(self) -> None:
+        # one send at a time; states queued meanwhile coalesce into the latest
+        while True:
+            await self._emit_kick.wait()
+            self._emit_kick.clear()
+            st = self._last_state
+            if st is None:
+                continue
+            try:
+                await self._bounded(self._emit(st), EMIT_TIMEOUT)
+            except asyncio.TimeoutError:
+                if not self._emit_stalled:
+                    self._emit_stalled = True
+                    log.warning("state emit to frontend timed out")
+                else:
+                    log.debug("state emit to frontend timed out")
+                continue
+            except Exception:
+                log.exception("emit failed")
+                continue
+            if self._emit_stalled:
+                self._emit_stalled = False
+                log.info("state emit to frontend working again")
+
+    async def _bounded(self, aw: Awaitable, timeout: float):
+        """Await aw, cancelling it if the injected sleep(timeout) ends first.
+
+        Like asyncio.wait_for, but on the injected clock (tests use a fake one).
+        Raises asyncio.TimeoutError on timeout. The cancelled awaitable is not
+        awaited, so one that ignores cancellation cannot hold up the caller.
+        """
+        work = asyncio.ensure_future(aw)
+        timer = asyncio.ensure_future(self._sleep(timeout))
         try:
-            await self._emit(st)
-        except Exception:
-            log.exception("emit failed")
+            await asyncio.wait({work, timer}, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            work.cancel()
+            raise
+        finally:
+            timer.cancel()
+        if work.done():
+            return work.result()
+        work.cancel()
+        work.add_done_callback(_consume)
+        raise asyncio.TimeoutError()
 
     def _save(self) -> None:
         try:
@@ -444,7 +547,9 @@ class Controller:
             self._session_started_at = self._clock()
             await self._emit_if_changed()
             tasks.append(asyncio.create_task(self._snapshots()))
-            tasks.append(asyncio.create_task(self._loop()))
+            loop_task = asyncio.create_task(self._loop())
+            tasks.append(loop_task)
+            tasks.append(asyncio.create_task(self._watchdog(loop_task)))
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
                 t.result()  # propagate the exception
@@ -506,7 +611,15 @@ class Controller:
         await self._emit_if_changed()
 
     async def _loop(self) -> None:
+        try:
+            await self._loop_iterations()
+        finally:
+            self._iter_started = None
+
+    async def _loop_iterations(self) -> None:
         while True:
+            self._iter_seq += 1
+            self._iter_started = self._clock()
             self._wake.clear()
             self._replan()
             if self._pending is not None:
@@ -522,7 +635,28 @@ class Controller:
                     continue
             await self._set_discovery(self._powered and self._plan.discover)
             await self._emit_if_changed()
+            self._iter_started = None  # an idle wait is not a stall
             await self._wait(self._plan.wake_at)
+
+    async def _watchdog(self, loop_task: asyncio.Task) -> None:
+        """Log where the loop is stuck if one iteration runs for too long."""
+        warned_seq, next_warn = None, 0.0
+        while True:
+            await self._sleep(WATCHDOG_INTERVAL_S)
+            started, seq = self._iter_started, self._iter_seq
+            if started is None or loop_task.done():
+                continue
+            now = self._clock()
+            if seq != warned_seq:
+                warned_seq, next_warn = seq, started + STALL_THRESHOLD_S
+            if now < next_warn:
+                continue
+            next_warn = now + STALL_THRESHOLD_S
+            try:
+                where = describe_await_chain(loop_task)
+            except Exception as e:  # diagnostics must never kill the session
+                where = f"<stack unavailable: {e!r}>"
+            log.warning("main loop stalled for %.0f s, awaiting: %s", now - started, where)
 
     async def _set_discovery(self, want: bool) -> None:
         if want == self._discovering:
@@ -562,11 +696,19 @@ class Controller:
         log.info("trying %s (direct)", mac)
         self._attempting = True
         await self._emit_if_changed()
+        started = self._clock()
+        log.debug("direct attempt %s: Connect started", mac)
         try:
-            await self._bus.connect(mac, timeout=DIRECT_CONNECT_TIMEOUT)
+            await self._bounded(self._bus.connect(mac, timeout=DIRECT_CONNECT_TIMEOUT),
+                                DIRECT_ATTEMPT_TIMEOUT)
         except BusClosed:
             raise
+        except asyncio.TimeoutError:
+            log.info("connect to %s failed: attempt timed out", mac)
+            return
         except BluezError as e:
+            log.debug("direct attempt %s: Connect failed after %.1f s",
+                      mac, self._clock() - started)
             if mac in self._connected or "AlreadyConnected" in str(e):
                 # it connected on its own (or via another path) meanwhile
                 log.info("%s connected meanwhile", mac)
@@ -584,6 +726,8 @@ class Controller:
             return
         finally:
             self._attempting = False
+        log.debug("direct attempt %s: Connect returned after %.1f s",
+                  mac, self._clock() - started)
         log.info("connected %s", mac)
         self._mark_connected(mac)
 

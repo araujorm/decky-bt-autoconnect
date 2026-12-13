@@ -88,6 +88,7 @@ class FakeBus:
         self.snapshot_calls = 0
         self.snapshot_errors: list[BaseException] = []
         self.snapshot_gate: asyncio.Event | None = None  # if set, the snapshot waits
+        self.discovery_gate: asyncio.Event | None = None  # if set, start_discovery waits
         self.queue: asyncio.Queue = asyncio.Queue()
         self.allow_subscribe = asyncio.Event()
         self.allow_subscribe.set()
@@ -119,6 +120,8 @@ class FakeBus:
 
     async def start_discovery(self):
         self._maybe_fail("start_discovery")
+        if self.discovery_gate is not None:
+            await self.discovery_gate.wait()
         assert self.subscribed, "discovery before subscription"
         self.log.append("start")
         if self.clock is not None:
@@ -201,14 +204,15 @@ def env(tmp_path):
     e.emitted = []
     e.ctrl = None
 
-    def make(devices=(), powered=True, settings=None):
+    def make(devices=(), powered=True, settings=None, emit=None):
         if settings is not None:
             save_settings(e.path, settings)
         e.bus = FakeBus(powered, devices)
         e.bus.clock = e.clock
 
-        async def emit(state):
-            e.emitted.append(state)
+        if emit is None:
+            async def emit(state):
+                e.emitted.append(state)
         e.ctrl = Controller(e.bus, e.audio, e.path, emit, clock=e.clock, sleep=e.clock.sleep)
         return e.ctrl
     e.make = make
@@ -1703,3 +1707,146 @@ async def test_resume_direct_attempt_waits_settle(env):
     assert len(env.bus.connect_calls) == n  # nothing before the settle delay
     await env.clock.advance(0.1)
     assert len(env.bus.connect_calls) == n + 1
+
+
+# --- stall protection: frontend emits, loop watchdog, attempt timeout ---
+
+
+async def test_hung_emit_does_not_stall_direct_attempts(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    calls = []
+
+    async def hung_emit(state):
+        calls.append(state)
+        await asyncio.get_running_loop().create_future()  # never completes
+
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}),
+                 emit=hung_emit)
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 50
+    await c.start()
+    await settle()
+    t0 = env.clock.t
+    await env.clock.advance(110)
+    starts = [s - t0 for _, s, _ in env.bus.connect_times]
+    assert starts == [0, 20, 40, 60, 80, 100]
+    assert len(calls) > 1  # later states are still sent after a timed out one
+    st = await c.get_state()
+    assert st["devices"][0]["mac"] == A
+    warns = [r for r in caplog.records
+             if r.getMessage() == "state emit to frontend timed out"]
+    assert len(warns) == 1 and warns[0].levelno == logging.WARNING
+
+
+async def test_emit_coalesces_to_latest_state(env):
+    gate = asyncio.Event()
+    sent = []
+
+    async def slow_emit(state):
+        await gate.wait()
+        sent.append(state)
+
+    c = env.make([dev(A, "Headphones")], emit=slow_emit)
+    await c.start()
+    await settle()
+    for s in (60, 300, 120):
+        await c.set_window_s(s)
+    gate.set()
+    await settle()
+    assert sent[-1]["window_s"] == 120
+    assert len(sent) <= 3  # intermediate states were dropped
+
+
+async def test_emit_warning_again_after_recovery(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    hang = [True]
+
+    async def emit(state):
+        if hang[0]:
+            await asyncio.get_running_loop().create_future()
+
+    c = env.make([dev(A, "Headphones")], emit=emit)
+    await c.start()
+    await settle()
+    await env.clock.advance(6)
+    hang[0] = False
+    await c.set_window_s(60)
+    await settle()
+    hang[0] = True
+    await c.set_window_s(300)
+    await settle()
+    await env.clock.advance(6)
+    warns = [r for r in caplog.records
+             if r.getMessage() == "state emit to frontend timed out"]
+    assert len(warns) == 2
+
+
+async def test_watchdog_logs_where_the_loop_is_stuck(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
+    env.bus.discovery_gate = asyncio.Event()  # StartDiscovery never returns
+    await c.start()
+    await settle()
+
+    def stalls():
+        return [r for r in caplog.records if "main loop stalled" in r.getMessage()]
+
+    await env.clock.advance(29)
+    assert stalls() == []
+    await env.clock.advance(1)
+    recs = stalls()
+    assert len(recs) == 1 and recs[0].levelno == logging.WARNING
+    msg = recs[0].getMessage()
+    assert "_set_discovery" in msg and "start_discovery" in msg
+    await env.clock.advance(25)
+    assert len(stalls()) == 1  # rate limited
+    await env.clock.advance(5)
+    assert len(stalls()) == 2
+    env.bus.discovery_gate.set()
+    await settle()
+    await env.clock.advance(60)
+    assert len(stalls()) == 2  # no longer stuck: an idle wait is not a stall
+
+
+async def test_watchdog_quiet_on_normal_direct_attempts(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_delay = 15.0
+    env.bus.connect_errors = [BluezError("Connect timed out after 15.0s")] * 100
+    await c.start()
+    await settle()
+    await env.clock.advance(300)
+    assert not [r for r in caplog.records if "stalled" in r.getMessage()]
+
+
+async def test_direct_attempt_controller_timeout(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_gate = asyncio.Event()  # Connect never returns
+    await c.start()
+    await settle()
+    assert env.bus.connect_calls == [A]
+    await env.clock.advance(19.9)
+    assert not [r for r in caplog.records if "attempt timed out" in r.getMessage()]
+    await env.clock.advance(0.1)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert f"connect to {A} failed: attempt timed out" in msgs
+    await settle()
+    # the hung Connect was cancelled and the next attempt (due at 20 s) started
+    assert env.bus.connect_calls == [A, A]
+    assert env.bus.in_flight == 1 and env.bus.max_in_flight == 1
+    await env.clock.advance(20)
+    assert env.bus.connect_calls == [A, A, A]
+    assert env.bus.max_in_flight == 1
+
+
+async def test_direct_attempt_debug_timing(env, caplog):
+    caplog.set_level(logging.DEBUG, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_delay = 4.0
+    env.bus.connect_errors = [PAGE_TIMEOUT]
+    await c.start()
+    await settle()
+    await env.clock.advance(5)
+    dbg = [r.getMessage() for r in caplog.records
+           if r.levelno == logging.DEBUG and A in r.getMessage()]
+    assert any("4.0 s" in m for m in dbg), dbg
