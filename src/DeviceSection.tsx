@@ -51,6 +51,12 @@ export function DeviceSection({ device }: { device: BtDeviceState }) {
               onChange={(o) => set(mac, "interval_min", o.data)}
             />
           )}
+          <ToggleField
+            label={t("pairingOnly")}
+            description={t("pairingOnlyDesc")}
+            checked={cfg.pairing_only}
+            onChange={(v) => set(mac, "pairing_only", v)}
+          />
         </>
       )}
       {device.audio &&

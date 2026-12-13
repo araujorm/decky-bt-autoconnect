@@ -1,7 +1,7 @@
 {
   "name": "bt-autoconnect",
   "version": "0.1.0",
-  "description": "Decky Loader plugin that automatically connects already-paired Bluetooth devices when they show up in a discovery.",
+  "description": "Decky Loader plugin that automatically connects already-paired Bluetooth devices.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",

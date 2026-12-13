@@ -1,16 +1,20 @@
 # BT Autoconnect
 
-A Decky Loader plugin that automatically connects already-paired Bluetooth devices when they show up in a discovery that the plugin runs itself.
+A Decky Loader plugin that automatically connects already-paired Bluetooth devices: on Steam start, on resume from suspend, on demand, and optionally at a regular interval.
 
 ## Why
 
-Headphones that are paired with several hosts usually only connect to the one they were last used with. Putting them in pairing mode makes them visible to everyone, and this plugin grabs them as soon as it sees them, so you do not have to open the Bluetooth menu and connect by hand. Because the plugin only connects to devices it actually sees advertising, it does not steal a device that is currently connected to another host.
+Headphones that are paired with several hosts usually only connect on their own to the one they were last used with. This plugin connects them to the Deck for you, so you do not have to open the Bluetooth menu and connect by hand.
+
+By default the plugin connects directly: it asks BlueZ to connect to the device by its address, without running a discovery. A paired device does not need to be discoverable for that, it only needs to accept connections (page scan), which most headphones do whenever they are on. This is what makes multipoint headphones (two hosts at the same time) work, because they keep accepting connections from a second host but are only discoverable in pairing mode. If the device is off or out of range the attempt simply fails and is retried later.
+
+Some headphones can only hold one connection: a direct connect would take them away from the phone or PC they are currently connected to. For those, turn on "Only when in pairing mode". The plugin then runs a discovery itself and only connects the device after it actually sees it, i.e. when you put it in pairing mode, so it never steals it from another host.
 
 ## Features
 
-- Per-device options: autoconnect, connect on resume, optional periodic search.
-- A search window (60, 120 or 300 s) opens on Steam start, on resume from suspend, and on demand with "Search now".
-- Optional periodic search per device, with a configurable interval (1 to 15 min).
+- Per-device options: autoconnect, connect on resume, optional periodic search, and "Only when in pairing mode".
+- A search window (60, 120 or 300 s) opens on Steam start, on resume from suspend, and on demand with "Search now". During the window each device is tried once every 20 s until it connects or the window ends (direct connect), or a discovery runs in 10 s on / 10 s off cycles (pairing mode only devices).
+- Optional periodic search per device, with a configurable interval (1 to 15 min): one direct connect attempt, or a short discovery for pairing mode only devices.
 - Game-aware: while a game is running and a Bluetooth input device (gamepad, keyboard) is connected, automatic searching is paused. "Search now" still works.
 - Audio devices: choose the profile / codec (any PipeWire card profile reported by pactl) that is applied after connecting.
 - Input devices (gamepads, keyboards, mice) are hidden from the list: they reconnect to the host on their own.

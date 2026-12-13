@@ -6,6 +6,8 @@ export interface DeviceCfg {
   periodic: boolean;
   interval_min: number;
   profile: string | null;
+  // only connect after seeing the device in discovery (pairing mode)
+  pairing_only: boolean;
 }
 
 export interface BtProfile {
