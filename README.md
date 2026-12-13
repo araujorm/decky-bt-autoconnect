@@ -53,3 +53,7 @@ python -m venv .venv
 ## Third-party software
 
 `py_modules/jeepney` is a vendored copy of [jeepney](https://gitlab.com/takluyver/jeepney) 0.9.0 (pure-Python D-Bus client), distributed under the MIT license. Its license text is in `py_modules/jeepney-0.9.0.dist-info/licenses/LICENSE`.
+
+## License
+
+BSD 3-Clause, see `LICENSE`.

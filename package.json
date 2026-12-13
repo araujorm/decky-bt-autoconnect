@@ -7,11 +7,23 @@
     "build": "rollup -c",
     "watch": "rollup -c -w"
   },
-  "keywords": ["decky", "decky-loader", "plugin", "bluetooth", "steam-deck"],
-  "repository": {"type": "git", "url": "git+https://github.com/araujorm/decky-bt-autoconnect.git"},
-  "bugs": {"url": "https://github.com/araujorm/decky-bt-autoconnect/issues"},
+  "keywords": [
+    "decky",
+    "decky-loader",
+    "plugin",
+    "bluetooth",
+    "steam-deck"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/araujorm/decky-bt-autoconnect.git"
+  },
+  "bugs": {
+    "url": "https://github.com/araujorm/decky-bt-autoconnect/issues"
+  },
   "homepage": "https://github.com/araujorm/decky-bt-autoconnect",
   "author": "Rodrigo Araujo",
+  "license": "BSD-3-Clause",
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
     "@decky/ui": "^4.12.0",
