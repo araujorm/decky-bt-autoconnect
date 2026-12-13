@@ -1,7 +1,7 @@
 from btac.scheduler import Plan, Scheduler
 from btac.settings import DeviceCfg
 
-A, B = "00:11:22:33:44:55", "00:11:22:33:44:66"
+A, B, C = "00:11:22:33:44:55", "00:11:22:33:44:66", "00:11:22:33:44:77"
 
 
 def devs():
@@ -318,7 +318,8 @@ def test_direct_window_attempts_without_discovery():
     s.attempted(B, 1)
     p = s.plan(1, d, set())
     assert not p.discover and p.direct_due == frozenset() and p.wake_at == 20
-    assert s.plan(20, d, set()).direct_due == {A, B}
+    assert s.plan(20, d, set()).direct_due == {A}
+    assert s.plan(21, d, set()).direct_due == {A, B}  # one cycle after its last attempt
 
 
 def test_direct_attempt_repeats_every_cycle_until_window_end():
@@ -335,16 +336,31 @@ def test_direct_attempt_repeats_every_cycle_until_window_end():
     assert p.direct_due == frozenset() and p.window_ends_at is None and p.wake_at is None
 
 
-def test_direct_late_attempt_still_counts_for_its_cycle():
-    # the loop was busy (another attempt): the target is attempted late in the same cycle
+def test_direct_late_attempt_keeps_one_cycle_spacing():
+    # the loop was busy (another attempt): the target is attempted late in the
+    # cycle, and its next attempt is one full cycle later
     s = Scheduler()
     d = ddevs()
     s.open_window("startup", 0, 120, d)
     s.attempted(A, 0)
     assert s.plan(15, d, set()).direct_due == {B}
     s.attempted(B, 15)
-    assert s.plan(16, d, set()).direct_due == frozenset()
-    assert s.plan(20, d, set()).direct_due == {A, B}
+    p = s.plan(16, d, set())
+    assert p.direct_due == frozenset() and p.wake_at == 20
+    assert s.plan(20, d, set()).direct_due == {A}
+    s.attempted(A, 20)
+    p = s.plan(21, d, set())
+    assert p.direct_due == frozenset() and p.wake_at == 35
+    assert s.plan(35, d, set()).direct_due == {B}
+
+
+def test_direct_order_least_recently_tried_first():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("startup", 0, 120, d)
+    assert s.direct_order({A, B}) == [A, B]
+    s.attempted(A, 0)
+    assert s.direct_order({A, B}) == [B, A]
 
 
 def test_direct_connected_not_due_and_window_ends():
@@ -364,16 +380,19 @@ def test_direct_target_never_connects_from_seen():
     assert not s.may_connect(A)
 
 
-def test_direct_manual_restarts_cycle():
+def test_direct_manual_restarts_cycle_keeps_spacing():
     s = Scheduler()
     d = ddevs()
     s.open_window("startup", 0, 120, d)
     s.attempted(A, 0)
-    s.attempted(B, 0)
-    assert s.plan(5, d, set()).direct_due == frozenset()
+    assert s.plan(5, d, set()).direct_due == {B}
     s.open_window("manual", 5, 120, d)
     p = s.plan(5, d, set())
-    assert p.direct_due == {A, B} and p.window_ends_at == 125
+    # B (never tried) right away, A one cycle after its last attempt
+    assert p.direct_due == {B} and p.window_ends_at == 125
+    s.attempted(B, 5)
+    assert s.plan(6, d, set()).wake_at == 20
+    assert s.plan(20, d, set()).direct_due == {A}
 
 
 def test_direct_periodic_single_attempt_when_due():
@@ -440,16 +459,39 @@ def test_mixed_direct_and_pairing_only():
     s = Scheduler()
     s.open_window("startup", 0, 120, d)
     p = s.plan(0, d, set())
-    assert p.discover and p.direct_due == {A} and p.targets == {A, B}
+    # on phase: discovery for B, the direct attempt on A waits for the off phase
+    assert p.discover and p.direct_due == frozenset() and p.targets == {A, B}
+    assert p.wake_at == 10
     assert not s.may_connect(A)
-    s.attempted(A, 0)
+    p = s.plan(10, d, set())
+    assert not p.discover and p.direct_due == {A}
+    s.attempted(A, 10)
+    p = s.plan(16, d, set())  # the attempt took 6 s
+    assert p.direct_due == frozenset() and p.wake_at == 20
+    p = s.plan(20, d, set())
+    assert p.discover and p.direct_due == frozenset() and p.wake_at == 30
+    assert s.plan(30, d, set()).direct_due == {A}
+    s.attempted(A, 30)
     for _ in range(3):
         assert s.may_connect(B)
-    p = s.plan(1, d, set())
-    # B used up its attempts: discovery stops, A keeps being attempted
+    p = s.plan(31, d, set())
+    # B used up its attempts: discovery stops, A goes back to the cycle start
     assert not p.discover and p.direct_due == frozenset() and p.window_ends_at == 120
-    assert p.wake_at == 20
-    assert s.plan(20, d, set()).direct_due == {A}
+    assert p.wake_at == 50  # one cycle after its last attempt (30)
+    assert s.plan(50, d, set()).direct_due == {A}
+
+
+def test_direct_late_attempt_with_pairing_only_waits_for_off_phase():
+    d = {A: DeviceCfg(autoconnect=True), C: DeviceCfg(autoconnect=True),
+         B: DeviceCfg(autoconnect=True, pairing_only=True)}
+    s = Scheduler()
+    s.open_window("startup", 0, 120, d)
+    assert s.plan(10, d, set()).direct_due == {A, C}
+    s.attempted(A, 10)
+    # A's attempt timed out at 25 (on phase of cycle 1): C waits for 30
+    p = s.plan(25, d, set())
+    assert p.discover and p.direct_due == frozenset() and p.wake_at == 30
+    assert s.plan(30, d, set()).direct_due == {A, C}
 
 
 def test_only_direct_targets_never_discover():
@@ -460,13 +502,28 @@ def test_only_direct_targets_never_discover():
         assert not s.plan(t, d, set()).discover
 
 
-def test_direct_periodic_with_pairing_only_burst_running():
-    # a running discovery burst does not hold back a due direct attempt
-    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=5),
+def test_direct_periodic_waits_for_pairing_only_burst():
+    # a running discovery burst holds a due direct attempt until it ends
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=2),
          B: DeviceCfg(autoconnect=True, pairing_only=True, periodic=True, interval_min=2)}
     s = Scheduler()
     s.plan(0, d, set())
     p = s.plan(120, d, set())
-    assert p.discover and p.targets == {B} and p.direct_due == frozenset()
+    assert p.discover and p.targets == {A, B} and p.direct_due == frozenset()
+    assert p.wake_at == 132
+    p = s.plan(132, d, set())
+    assert not p.discover and p.direct_due == {A}
+    s.attempted(A, 133)
+    assert s.plan(134, d, set()).direct_due == frozenset()
+
+
+def test_direct_periodic_not_held_without_burst():
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=5),
+         B: DeviceCfg(autoconnect=True, pairing_only=True, periodic=True, interval_min=2)}
+    s = Scheduler()
+    s.plan(0, d, set())
+    assert s.plan(120, d, set()).discover
+    assert s.plan(240, d, set()).discover
+    assert not s.plan(252, d, set()).discover  # B's second burst is over
     p = s.plan(300, d, set())
-    assert p.direct_due == {A}
+    assert p.direct_due == {A} and not p.discover

@@ -4,8 +4,12 @@ Two kinds of target:
 - direct (the default): the controller pages the device by address
   (Device1.Connect) without any discovery. Inside a window there is one
   attempt per duty cycle (at the start of the cycle, or as soon as the
-  controller is free), until connected or the window ends; failures do not
-  use up anything. A periodic "burst" of a direct target is one attempt.
+  controller is free), at least one cycle apart per device, until connected
+  or the window ends; failures do not use up anything. A periodic "burst" of
+  a direct target is one attempt. While pairing_only targets are being
+  searched for, direct attempts only start in the off phase of the cycle and
+  wait for a periodic discovery burst to end, so the radio time of discovery
+  is not eaten by pages (the controller stops discovery during an attempt).
 - pairing_only: the old behaviour. Discovery runs in the on-phase of the duty
   cycle (or during a periodic burst) and the device is connected only after
   it is seen, with at most `max_attempts` per window/burst.
@@ -105,6 +109,7 @@ class Scheduler:
                     self._attempts[m] = 0  # just joined: attempts for this window
             if trigger == "manual":
                 # "search now": restart the on/off phase and give 3 fresh attempts
+                # (a direct target still keeps one cycle between its attempts)
                 w.start = now
                 for m in w.targets:
                     self._attempts[m] = 0
@@ -129,6 +134,10 @@ class Scheduler:
         """The controller started a direct connect attempt on `mac`."""
         self._last_try[mac] = now
         self._periodic_direct.discard(mac)
+
+    def direct_order(self, macs) -> list[str]:
+        """Due direct targets, least recently tried first (so none is starved)."""
+        return sorted(macs, key=lambda m: (self._last_try.get(m, -math.inf), m))
 
     def plan(self, now: float, devices: dict[str, DeviceCfg], connected: set[str]) -> Plan:
         # due times of the periodic devices
@@ -204,11 +213,11 @@ class Scheduler:
                     boundary = cycle_start + cycle
                 wakes.append(min(boundary, w.end))
             for m in active - scanned:
-                # one attempt per cycle; a late one (controller busy) still counts
-                if self._last_try.get(m, -math.inf) < cycle_start:
+                t = self._next_direct(w, m, now, bool(active & scanned))
+                if t <= now:
                     direct_due.add(m)
                 else:
-                    wakes.append(min(cycle_start + cycle, w.end))
+                    wakes.append(min(t, w.end))
             wakes.append(w.end)
             window_ends_at = w.end
         if self._burst_end is not None:
@@ -219,12 +228,34 @@ class Scheduler:
         pending = self._periodic_direct - connected
         direct_due |= pending
         targets |= pending
+        if self._burst_end is not None:
+            # a discovery burst is running: direct attempts wait for its end
+            direct_due = set()
         if not self._game:
             wakes += [t for t in due.values() if t > now]
 
         self._active = frozenset(scan)
         return Plan(discover, frozenset(targets), min(wakes) if wakes else None,
                     window_ends_at, frozenset(direct_due))
+
+    def _next_direct(self, w: _Window, mac: str, now: float, scanning: bool) -> float:
+        """Earliest time at which a direct attempt on `mac` is allowed in window `w`.
+
+        At most one attempt per cycle and at least one cycle between attempts on
+        the same device; with pairing_only targets in the window, only in the
+        off phase (the on phase belongs to discovery).
+        """
+        cycle = self.burst_on + self.burst_off
+        offset = self.burst_on if scanning else 0.0
+        last = self._last_try.get(mac, -math.inf)
+        t = max(now, last + cycle)
+        k = math.floor((t - w.start) / cycle)
+        allowed = w.start + k * cycle + offset
+        if t < allowed:
+            t = allowed
+        if last >= allowed:  # already tried in this cycle
+            t = allowed + cycle
+        return t
 
     def _exhausted(self, scanned: set[str]) -> set[str]:
         # only pairing_only targets have an attempt cap

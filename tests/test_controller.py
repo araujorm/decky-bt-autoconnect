@@ -76,6 +76,11 @@ class FakeBus:
         self.connect_gate: asyncio.Event | None = None  # if set, connect() waits
         self.in_flight = 0
         self.max_in_flight = 0
+        # if set, connect() takes this long on the fake clock (a page to an absent device)
+        self.connect_delay = 0.0
+        self.clock = None  # FakeClock, set by the env fixture
+        self.connect_times: list[tuple[str, float, float]] = []  # (mac, start, end)
+        self.disc_log: list[tuple[str, float]] = []  # ("start"/"stop", time)
         self.call_errors: dict[str, BaseException] = {}
         self.open_calls = 0
         self.close_calls = 0
@@ -115,10 +120,14 @@ class FakeBus:
         self._maybe_fail("start_discovery")
         assert self.subscribed, "discovery before subscription"
         self.log.append("start")
+        if self.clock is not None:
+            self.disc_log.append(("start", self.clock()))
         self.discovering = True
 
     async def stop_discovery(self):
         self.log.append("stop")
+        if self.clock is not None and self.discovering:
+            self.disc_log.append(("stop", self.clock()))
         self.discovering = False
 
     async def connect(self, mac, timeout=30.0):
@@ -127,8 +136,13 @@ class FakeBus:
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
+            start = self.clock() if self.clock is not None else 0.0
             if self.connect_gate is not None:
                 await self.connect_gate.wait()
+            if self.connect_delay:
+                await self.clock.sleep(self.connect_delay)
+            if self.clock is not None:
+                self.connect_times.append((mac, start, self.clock()))
         finally:
             self.in_flight -= 1
         if self.connect_errors:
@@ -190,6 +204,7 @@ def env(tmp_path):
         if settings is not None:
             save_settings(e.path, settings)
         e.bus = FakeBus(powered, devices)
+        e.bus.clock = e.clock
 
         async def emit(state):
             e.emitted.append(state)
@@ -1404,17 +1419,25 @@ async def test_mixed_direct_and_pairing_only(env):
     env.bus.connect_errors = [PAGE_TIMEOUT]
     await c.start()
     await settle()
-    # A is paged directly (with discovery off), then discovery runs only for B
-    assert connects(env.bus) == [("connect", A, False, 15.0)]
-    assert env.bus.discovering
+    # discovery runs only for B; A (direct) waits for the off phase
+    assert env.bus.discovering and env.bus.connect_calls == []
     env.bus.push(Seen(A, -50))  # a direct target is not connected from discovery
     await settle()
-    assert env.bus.connect_calls == [A]
+    assert env.bus.connect_calls == []
+    await env.clock.advance(10)
+    assert connects(env.bus) == [("connect", A, False, 15.0)]  # paged with discovery off
+    assert not env.bus.discovering
+    await env.clock.advance(10)  # on phase again
+    assert env.bus.discovering
     env.bus.push(Seen(B, -50))
     await settle()
     assert connects(env.bus)[-1] == ("connect", B, False, 30.0)
-    assert not env.bus.discovering  # only A (direct) is left
-    await env.clock.advance(20)
+    assert not env.bus.discovering  # only A (direct) is left: no discovery
+    # without pairing_only targets, A is due again one cycle after its last
+    # attempt (t0 + 10), no longer held for the off phase
+    await env.clock.advance(9)
+    assert env.bus.connect_calls == [A, B]
+    await env.clock.advance(1)
     assert env.bus.connect_calls == [A, B, A]
     assert not env.bus.discovering
 
@@ -1465,3 +1488,159 @@ async def test_switching_to_pairing_only_mid_window_starts_discovery(env):
     await c.set_device_option(A, "pairing_only", True)
     await settle()
     assert env.bus.discovering
+
+
+# --- direct attempts that take time; discovery for pairing_only is not starved ---
+
+
+def on_phases(bus, until):
+    """Discovery spans (start, stop) from the bus log; a running one ends at `until`."""
+    spans, start = [], None
+    for ev, t in bus.disc_log:
+        if ev == "start":
+            start = t
+        elif start is not None:
+            spans.append((start, t))
+            start = None
+    if start is not None:
+        spans.append((start, until))
+    return spans
+
+
+async def _mixed_slow(env, delay):
+    c = env.make([dev(A, "Headphones"), dev(B, "Speaker", OTHER), dev(C, "Earbuds")],
+                 settings=Settings(devices={A: marked(), C: marked(), B: scanned()}))
+    env.bus.connect_delay = delay
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 100
+    await c.start()
+    await settle()
+    t0 = env.clock.t
+    await env.clock.advance(120)
+    return t0
+
+
+@pytest.mark.parametrize("delay", [5.0, 15.0])
+async def test_slow_direct_attempts_do_not_starve_discovery(env, delay):
+    t0 = await _mixed_slow(env, delay)
+    spans = on_phases(env.bus, env.clock.t)
+    # discovery starts right away (direct attempts wait for the off phase)
+    assert spans and spans[0][0] == t0
+    # every on phase of the window gets discovery for most of its 10 s
+    for k in range(6):
+        on_start, on_end = t0 + 20 * k, t0 + 20 * k + 10
+        covered = sum(max(0.0, min(e, on_end) - max(s, on_start)) for s, e in spans)
+        assert covered >= 5.0, (k, covered, spans)
+    # direct attempts only start in the off phase, one at a time
+    for mac, start, end in env.bus.connect_times:
+        assert (start - t0) % 20 >= 10, (mac, start - t0)
+    assert env.bus.max_in_flight == 1
+    assert {m for m, _, _ in env.bus.connect_times} == {A, C}
+
+
+async def test_seen_during_mixed_slow_window_connects_pairing_only(env):
+    c = env.make([dev(A, "Headphones"), dev(B, "Speaker", OTHER)],
+                 settings=Settings(devices={A: marked(), B: scanned()}))
+    env.bus.connect_delay = 5.0
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 100
+    await c.start()
+    await settle()
+    for _ in range(3):
+        await env.clock.advance(20)
+    assert env.bus.discovering  # on phase of cycle 3
+    env.bus.connect_errors = []
+    env.bus.push(Seen(B, -50))
+    await settle()
+    await env.clock.advance(5)
+    assert B in env.bus.connect_calls
+
+
+async def test_direct_periodic_waits_for_pairing_only_burst(env):
+    c = env.make([dev(A, "Headphones"), dev(B, "Speaker", OTHER)],
+                 settings=Settings(devices={A: marked(periodic=True, interval_min=2),
+                                            B: scanned(periodic=True, interval_min=2)}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 100
+    await c.start()
+    await settle()
+    t0 = env.clock.t
+    await env.clock.advance(239)
+    assert not env.bus.discovering
+    await env.clock.advance(1)  # both due at t0 + 240: discovery burst for B first
+    assert env.bus.discovering
+    await env.clock.advance(20)
+    # periodic direct attempts (after the startup window) start when the 12 s
+    # burst ends: t0 + 120 + 12 and t0 + 240 + 12
+    starts = [s - t0 for _, s, _ in env.bus.connect_times if s - t0 >= 120]
+    assert starts == [132, 252]
+
+
+async def test_direct_timeout_crossing_cycle_boundary(env):
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_delay = 15.0
+    env.bus.connect_errors = [BluezError("Connect timed out after 15.0s")] * 100
+    await c.start()
+    await settle()
+    t0 = env.clock.t
+    await env.clock.advance(130)
+    starts = [s - t0 for _, s, _ in env.bus.connect_times]
+    assert starts == [0, 20, 40, 60, 80, 100]
+    assert "start" not in env.bus.log
+
+
+async def test_two_direct_targets_slow_attempts_spacing(env):
+    c = env.make([dev(A, "Headphones"), dev(C, "Earbuds")],
+                 settings=Settings(devices={A: marked(), C: marked()}))
+    env.bus.connect_delay = 15.0
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 100
+    await c.start()
+    await settle()
+    await env.clock.advance(130)
+    times = env.bus.connect_times
+    assert env.bus.max_in_flight == 1
+    for prev, nxt in zip(times, times[1:]):
+        assert nxt[1] >= prev[2]  # sequential radio use
+    for mac in (A, C):
+        starts = [s for m, s, _ in times if m == mac]
+        assert len(starts) >= 3
+        assert all(b - a >= 20 for a, b in zip(starts, starts[1:])), (mac, starts)
+
+
+# --- device connected on its own during a direct attempt ---
+
+
+async def test_direct_already_connected_error_not_logged_as_failure(env, caplog):
+    caplog.set_level(logging.DEBUG, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_errors = [BluezError("org.bluez.Error.AlreadyConnected: Already Connected")]
+    await c.start()
+    await settle()
+    msgs = [r.getMessage() for r in caplog.records]
+    assert not any(m.startswith(f"connect to {A} failed") for m in msgs)
+    assert f"{A} connected meanwhile" in msgs
+
+
+async def test_direct_in_progress_logged_at_debug(env, caplog):
+    caplog.set_level(logging.DEBUG, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_errors = [BluezError("org.bluez.Error.InProgress: In Progress")]
+    await c.start()
+    await settle()
+    recs = [r for r in caplog.records if A in r.getMessage() and "progress" in r.getMessage()]
+    assert recs and all(r.levelno == logging.DEBUG for r in recs)
+    assert not any(r.getMessage().startswith(f"connect to {A} failed") for r in caplog.records)
+
+
+async def test_direct_connected_event_during_failed_attempt(env, caplog):
+    caplog.set_level(logging.DEBUG, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT]
+    env.bus.connect_gate = asyncio.Event()
+    await c.start()
+    await settle()
+    env.bus.devices = [dev(A, "Headphones", connected=True)]
+    env.bus.push(ConnectedChanged(A, True))
+    await settle()
+    env.bus.connect_gate.set()
+    await settle()
+    msgs = [r.getMessage() for r in caplog.records]
+    assert not any(m.startswith(f"connect to {A} failed") for m in msgs)
+    assert f"{A} connected meanwhile" in msgs

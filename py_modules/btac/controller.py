@@ -39,7 +39,9 @@ from .settings import (INTERVAL_CHOICES_MIN, WINDOW_CHOICES_S, DeviceCfg, Settin
 log = logging.getLogger("btac")
 
 CONNECT_TIMEOUT = 30.0
-# a page normally fails in ~5 s in BlueZ
+# a page normally fails in ~5 s in BlueZ. This is only the D-Bus call timeout:
+# it does not cancel BlueZ's Connect, so a slow profile setup may still
+# complete after it, and the next attempt may get InProgress.
 DIRECT_CONNECT_TIMEOUT = 15.0
 REOPEN_DELAY = 5.0
 # Consecutive failures when reopening (bus or unexpected): 5, 10, 20, 40, 60, 60... s
@@ -513,7 +515,7 @@ class Controller:
                 await self._connect(mac)
                 continue
             if self._powered and self._plan.direct_due:
-                mac = sorted(self._plan.direct_due)[0]
+                mac = self._scheduler.direct_order(self._plan.direct_due)[0]
                 if mac not in self._connected:
                     await self._set_discovery(False)
                     await self._try_direct(mac)
@@ -561,8 +563,19 @@ class Controller:
         except BusClosed:
             raise
         except BluezError as e:
-            # the device is off, out of range or connected elsewhere: expected
-            log.info("connect to %s failed: %s", mac, e)
+            if mac in self._connected or "AlreadyConnected" in str(e):
+                # it connected on its own (or via another path) meanwhile
+                log.info("%s connected meanwhile", mac)
+                if mac not in self._connected:
+                    self._gen += 1
+                    self._connected.add(mac)
+                    self._sync_game()
+            elif "InProgress" in str(e):
+                # a previous Connect (or the device itself) is still at it
+                log.debug("connect to %s already in progress", mac)
+            else:
+                # the device is off, out of range or connected elsewhere: expected
+                log.info("connect to %s failed: %s", mac, e)
             return
         finally:
             self._attempting = False
