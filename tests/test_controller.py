@@ -73,6 +73,9 @@ class FakeBus:
         self.log: list = []
         self.connect_calls: list[str] = []
         self.connect_errors: list[BaseException] = []
+        self.connect_gate: asyncio.Event | None = None  # if set, connect() waits
+        self.in_flight = 0
+        self.max_in_flight = 0
         self.call_errors: dict[str, BaseException] = {}
         self.open_calls = 0
         self.close_calls = 0
@@ -121,6 +124,13 @@ class FakeBus:
     async def connect(self, mac, timeout=30.0):
         self.log.append(("connect", mac, self.discovering, timeout))
         self.connect_calls.append(mac)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.connect_gate is not None:
+                await self.connect_gate.wait()
+        finally:
+            self.in_flight -= 1
         if self.connect_errors:
             raise self.connect_errors.pop(0)
         self.devices = [dev(d.mac, d.name, d.uuids, True) if d.mac == mac else d
@@ -197,13 +207,19 @@ async def _cleanup(env):
 
 
 def marked(**kw):
+    # direct connect (the default)
     return DeviceCfg(autoconnect=True, **kw)
+
+
+def scanned(**kw):
+    # connects only after seeing the device in discovery (pairing mode)
+    return DeviceCfg(autoconnect=True, pairing_only=True, **kw)
 
 
 # --- core behaviour -------------------------------------------------------
 
 async def test_startup_scans_and_connects_when_seen(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -219,7 +235,7 @@ async def test_startup_scans_and_connects_when_seen(env):
 
 
 async def test_not_seen_never_connects(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     await env.clock.advance(130)
@@ -231,7 +247,7 @@ async def test_not_seen_never_connects(env):
 
 
 async def test_powered_off_no_discovery(env):
-    c = env.make([dev(A, "Headphones")], powered=False, settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], powered=False, settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     assert "start" not in env.bus.log
@@ -246,7 +262,7 @@ async def test_powered_off_no_discovery(env):
 
 
 async def test_bus_error_recovers(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -269,18 +285,18 @@ async def test_bus_error_recovers(env):
 
 
 async def test_unpaired_marked_device_ignored(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={C: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={C: scanned()}))
     await c.start()
     await settle()
     assert "start" not in env.bus.log
     st = await c.get_state()
     assert [d["mac"] for d in st["devices"]] == [A]
     await c.set_device_option(A, "periodic", True)
-    assert load_settings(env.path).devices[C] == marked()
+    assert load_settings(env.path).devices[C] == scanned()
 
 
 async def test_connect_failure_counts_and_resumes(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     env.bus.connect_errors = [BluezError("org.bluez.Error.Failed")] * 3
     await c.start()
     await settle()
@@ -316,7 +332,7 @@ async def test_profile_applied_on_connect_by_anyone(env):
 async def test_game_running_stops_discovery(env):
     # only blocks while a BT input device is connected
     c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID, connected=True)],
-                 settings=Settings(devices={A: marked()}))
+                 settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -341,7 +357,7 @@ async def test_game_running_stops_discovery(env):
 
 async def test_resume_opens_resume_window(env):
     c = env.make([dev(A, "Headphones"), dev(B, "Comando", OTHER)],
-                 settings=Settings(devices={A: marked(on_resume=True), B: marked()}))
+                 settings=Settings(devices={A: scanned(on_resume=True), B: scanned()}))
     await c.start()
     await settle()
     await env.clock.advance(130)  # startup window ends
@@ -412,14 +428,15 @@ async def test_marking_device_replans_but_no_new_window(env):
     await settle()
     await c.set_device_option(A, "autoconnect", True)
     await settle()
-    assert "start" not in env.bus.log
+    assert "start" not in env.bus.log and env.bus.connect_calls == []
     await c.frontend_loaded()
     await settle()
-    assert env.bus.discovering
+    assert env.bus.connect_calls == [A]  # direct connect (default)
+    assert "start" not in env.bus.log
 
 
 async def test_unmarking_target_stops_discovery(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -429,7 +446,7 @@ async def test_unmarking_target_stops_discovery(env):
 
 
 async def test_frontend_loaded_merges_startup_window(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     await env.clock.advance(5)
@@ -440,7 +457,7 @@ async def test_frontend_loaded_merges_startup_window(env):
 
 
 async def test_window_ends_in_rounds_up(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     env.clock.t += 0.5
@@ -450,7 +467,7 @@ async def test_window_ends_in_rounds_up(env):
 
 
 async def test_seen_ignored_when_not_scanning(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     await env.clock.advance(12)  # off phase of the duty cycle
@@ -467,7 +484,7 @@ async def test_seen_ignored_when_not_scanning(env):
 
 async def test_seen_of_non_target_ignored(env):
     c = env.make([dev(A, "Headphones"), dev(B, "Comando", OTHER)],
-                 settings=Settings(devices={A: marked()}))
+                 settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     env.bus.push(Seen(B, -40))
@@ -489,7 +506,7 @@ async def test_devices_changed_resnapshots(env):
 
 
 async def test_powered_off_stops_everything(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -507,7 +524,7 @@ async def test_powered_off_stops_everything(env):
 
 async def test_periodic_burst(env):
     c = env.make([dev(A, "Headphones")],
-                 settings=Settings(devices={A: marked(periodic=True, interval_min=5)}))
+                 settings=Settings(devices={A: scanned(periodic=True, interval_min=5)}))
     await c.start()
     await settle()
     await env.clock.advance(125)  # startup window ended
@@ -523,7 +540,7 @@ async def test_periodic_burst(env):
 
 
 async def test_state_shape_and_order(env):
-    s = Settings(devices={B: marked()})
+    s = Settings(devices={B: scanned()})
     c = env.make([dev(A, "zeta"), dev(B, "Alfa", OTHER), dev(C, "beta", connected=True)], settings=s)
     await c.start()
     await settle()
@@ -534,14 +551,15 @@ async def test_state_shape_and_order(env):
     d = {x["mac"]: x for x in st["devices"]}
     assert d[B]["audio"] is False and d[A]["audio"] is True
     assert d[B]["cfg"] == {"autoconnect": True, "on_resume": False, "periodic": False,
-                           "interval_min": 1, "profile": None}
+                           "interval_min": 1, "profile": None, "pairing_only": True}
+    assert d[A]["cfg"]["pairing_only"] is False
     assert d[A]["cfg"]["on_resume"] is True and d[A]["profiles"] == []
     assert st["scanning"] is True and st["window_s"] == 120
     assert env.emitted[-1] == st
 
 
 async def test_bus_error_from_connect_recovers(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     env.bus.connect_errors = [BusClosed("caiu")]
     await c.start()
     await settle()
@@ -553,7 +571,7 @@ async def test_bus_error_from_connect_recovers(env):
 
 
 async def test_bus_error_from_start_discovery_recovers(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     env.bus.call_errors["start_discovery"] = OSError("socket")
     await c.start()
     await settle()
@@ -563,7 +581,7 @@ async def test_bus_error_from_start_discovery_recovers(env):
 
 
 async def test_unexpected_exception_logged_with_traceback(env, caplog):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     env.bus.call_errors["start_discovery"] = RuntimeError("bug")
     with caplog.at_level(logging.ERROR, logger="btac"):
         await c.start()
@@ -573,7 +591,7 @@ async def test_unexpected_exception_logged_with_traceback(env, caplog):
 
 
 async def test_stop_stops_discovery_and_closes(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -595,7 +613,7 @@ async def test_known_profiles_refreshed_for_connected_audio_at_start(env):
 # --- subscription before the snapshot; the supervisor never dies ----------------------
 
 async def test_no_snapshot_or_discovery_before_subscription(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     env.bus.allow_subscribe.clear()
     await c.start()
     await settle()
@@ -608,7 +626,7 @@ async def test_no_snapshot_or_discovery_before_subscription(env):
 
 
 async def test_change_before_subscription_not_lost(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     env.bus.allow_subscribe.clear()
     await c.start()
     await settle()
@@ -622,7 +640,7 @@ async def test_change_before_subscription_not_lost(env):
 
 
 async def test_resubscribes_before_snapshot_on_reopen(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     env.bus.allow_subscribe.clear()
@@ -638,7 +656,7 @@ async def test_resubscribes_before_snapshot_on_reopen(env):
 
 
 async def test_bus_unavailable_at_start_opens_startup_window_later(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     env.bus.call_errors["open"] = OSError("no bus")
     await c.start()
     await settle()
@@ -648,7 +666,7 @@ async def test_bus_unavailable_at_start_opens_startup_window_later(env):
 
 
 async def test_unexpected_error_on_reopen_logged_and_retried_with_backoff(env, caplog):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     env.bus.snapshot_errors = [RuntimeError("parse"), RuntimeError("parse"),
@@ -684,7 +702,7 @@ def test_unexpected_backoff_caps_at_60():
 # --- triggers with the adapter off ----------------------------------------
 
 async def test_trigger_while_unpowered_opens_with_remaining_time(env):
-    c = env.make([dev(A, "Headphones")], powered=False, settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], powered=False, settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     await env.clock.advance(50)
@@ -697,7 +715,7 @@ async def test_trigger_while_unpowered_opens_with_remaining_time(env):
 
 
 async def test_expired_trigger_while_unpowered_dropped(env):
-    c = env.make([dev(A, "Headphones")], powered=False, settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], powered=False, settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     await env.clock.advance(130)
@@ -718,7 +736,7 @@ async def test_expired_trigger_while_unpowered_dropped(env):
 
 async def test_resume_while_unpowered_opens_resume_window_on_power(env):
     c = env.make([dev(A, "Headphones"), dev(B, "Comando", OTHER)],
-                 settings=Settings(devices={A: marked(on_resume=True), B: marked()}))
+                 settings=Settings(devices={A: scanned(on_resume=True), B: scanned()}))
     await c.start()
     await settle()
     await env.clock.advance(130)
@@ -744,7 +762,7 @@ async def test_resume_while_unpowered_opens_resume_window_on_power(env):
 # --- bluetoothd missing: backoff and no log spam --------------------------------
 
 async def test_missing_bluetoothd_backs_off_and_logs_once_per_step(env, caplog):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     env.bus.snapshot_errors = [BluezError("org.freedesktop.DBus.Error.ServiceUnknown")] * 7
     with caplog.at_level(logging.WARNING, logger="btac"):
         await c.start()
@@ -806,7 +824,7 @@ async def test_updated_known_device_resnapshots(env):
 
 
 async def test_seen_not_blocked_behind_snapshot_and_snapshots_coalesce(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -839,7 +857,7 @@ async def test_connected_change_during_snapshot_not_lost(env):
 
 
 async def test_powered_off_event_stops_at_once(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     env.bus.snapshot_gate = asyncio.Event()
@@ -867,7 +885,7 @@ async def test_events_stream_closed_when_handler_fails(env):
 
 
 async def test_stale_snapshot_does_not_undo_power_off(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     starts = env.bus.log.count("start")
@@ -891,7 +909,7 @@ async def test_stale_snapshot_does_not_undo_power_off(env):
 
 async def test_game_without_input_keeps_windows_and_duty_cycle(env):
     c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID)],
-                 settings=Settings(devices={A: marked(on_resume=True)}))
+                 settings=Settings(devices={A: scanned(on_resume=True)}))
     await c.start()
     await settle()
     await c.set_game_running(True)
@@ -913,7 +931,7 @@ async def test_game_without_input_keeps_windows_and_duty_cycle(env):
 
 async def test_game_without_input_periodic_still_fires(env):
     c = env.make([dev(A, "Headphones")],
-                 settings=Settings(devices={A: marked(periodic=True, interval_min=5)}))
+                 settings=Settings(devices={A: scanned(periodic=True, interval_min=5)}))
     await c.start()
     await settle()
     await c.set_game_running(True)
@@ -925,7 +943,7 @@ async def test_game_without_input_periodic_still_fires(env):
 
 async def test_game_with_input_connected_blocks(env):
     c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID, connected=True)],
-                 settings=Settings(devices={A: marked(periodic=True, interval_min=5)}))
+                 settings=Settings(devices={A: scanned(periodic=True, interval_min=5)}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -950,7 +968,7 @@ async def test_game_with_input_connected_blocks(env):
 
 async def test_input_connects_mid_game_closes_window(env):
     c = env.make([dev(A, "Headphones"), dev(D, "MX Keys", HOGP)],
-                 settings=Settings(devices={A: marked()}))
+                 settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     await c.set_game_running(True)
@@ -967,7 +985,7 @@ async def test_input_connects_mid_game_closes_window(env):
 async def test_last_input_disconnects_mid_game_triggers_valid_again(env):
     c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID, connected=True),
                   dev(E, "MX Keys", HOGP, connected=True)],
-                 settings=Settings(devices={A: marked(on_resume=True)}))
+                 settings=Settings(devices={A: scanned(on_resume=True)}))
     await c.start()
     await settle()
     await c.set_game_running(True)
@@ -989,7 +1007,7 @@ async def test_last_input_disconnects_mid_game_triggers_valid_again(env):
 
 async def test_game_ends_with_input_connected_unblocks(env):
     c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID, connected=True)],
-                 settings=Settings(devices={A: marked(on_resume=True)}))
+                 settings=Settings(devices={A: scanned(on_resume=True)}))
     await c.start()
     await settle()
     await c.set_game_running(True)
@@ -1006,7 +1024,7 @@ async def test_game_ends_with_input_connected_unblocks(env):
 
 async def test_game_blocking_survives_power_cycle(env):
     c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID, connected=True)],
-                 settings=Settings(devices={A: marked(on_resume=True)}))
+                 settings=Settings(devices={A: scanned(on_resume=True)}))
     await c.start()
     await settle()
     await c.set_game_running(True)
@@ -1025,8 +1043,8 @@ async def test_game_blocking_survives_power_cycle(env):
 
 async def test_input_only_device_never_target_and_not_listed(env):
     c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID), dev(E, "MX Keys", HOGP)],
-                 settings=Settings(devices={A: marked(), D: marked(on_resume=True),
-                                            E: marked(periodic=True)}))
+                 settings=Settings(devices={A: scanned(), D: scanned(on_resume=True),
+                                            E: scanned(periodic=True)}))
     await c.start()
     await settle()
     assert env.bus.discovering
@@ -1049,11 +1067,11 @@ async def test_input_only_device_never_target_and_not_listed(env):
     assert env.bus.connect_calls == [A]
     # settings intact
     saved = load_settings(env.path).devices
-    assert saved[D] == marked(on_resume=True) and saved[E] == marked(periodic=True)
+    assert saved[D] == scanned(on_resume=True) and saved[E] == scanned(periodic=True)
 
 
 async def test_input_only_only_marked_gives_no_window(env):
-    c = env.make([dev(D, "Gamepad", HID)], settings=Settings(devices={D: marked()}))
+    c = env.make([dev(D, "Gamepad", HID)], settings=Settings(devices={D: scanned()}))
     await c.start()
     await settle()
     await c.scan_now()
@@ -1063,7 +1081,7 @@ async def test_input_only_only_marked_gives_no_window(env):
 
 
 async def test_audio_and_input_device_listed_and_eligible(env):
-    c = env.make([dev(E, "Headset", AUDIO + HID)], settings=Settings(devices={E: marked()}))
+    c = env.make([dev(E, "Headset", AUDIO + HID)], settings=Settings(devices={E: scanned()}))
     await c.start()
     await settle()
     st = await c.get_state()
@@ -1080,7 +1098,7 @@ async def test_audio_and_input_device_listed_and_eligible(env):
 
 async def test_resume_while_unpowered_and_game_blocking_opens_nothing_on_power(env):
     c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID, connected=True)],
-                 settings=Settings(devices={A: marked(on_resume=True)}))
+                 settings=Settings(devices={A: scanned(on_resume=True)}))
     await c.start()
     await settle()
     await c.set_game_running(True)
@@ -1104,7 +1122,7 @@ async def test_resume_while_unpowered_and_game_blocking_opens_nothing_on_power(e
 
 async def test_periodic_enabled_while_connected_fires_after_disconnect(env):
     c = env.make([dev(A, "Headphones", connected=True)],
-                 settings=Settings(devices={A: marked(on_resume=True)}))
+                 settings=Settings(devices={A: scanned(on_resume=True)}))
     await c.start()
     await settle()
     await env.clock.advance(30)
@@ -1125,7 +1143,7 @@ async def test_periodic_enabled_while_connected_fires_after_disconnect(env):
 
 
 async def test_periodic_enabled_while_disconnected_fires(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked(on_resume=True)}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned(on_resume=True)}))
     await c.start()
     await settle()
     await env.clock.advance(125)  # startup window ended
@@ -1141,7 +1159,7 @@ async def test_periodic_enabled_while_disconnected_fires(env):
 
 
 async def test_periodic_enabled_before_first_snapshot_fires(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked(on_resume=True)}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned(on_resume=True)}))
     env.bus.allow_subscribe.clear()
     await c.start()
     await settle()
@@ -1157,7 +1175,7 @@ async def test_periodic_enabled_before_first_snapshot_fires(env):
 
 async def test_periodic_with_game_no_input_after_disconnect(env):
     c = env.make([dev(A, "Headphones", connected=True), dev(D, "Gamepad", HID)],
-                 settings=Settings(devices={A: marked(on_resume=True)}))
+                 settings=Settings(devices={A: scanned(on_resume=True)}))
     await c.start()
     await settle()
     await c.set_game_running(True)
@@ -1177,7 +1195,7 @@ async def test_periodic_with_game_no_input_after_disconnect(env):
 async def test_info_logs_window_burst_and_discovery(env, caplog):
     caplog.set_level(logging.INFO, logger="btac")
     c = env.make([dev(A, "Headphones")],
-                 settings=Settings(devices={A: marked(periodic=True, interval_min=2)}))
+                 settings=Settings(devices={A: scanned(periodic=True, interval_min=2)}))
     await c.start()
     await settle()
     msgs = [r.getMessage() for r in caplog.records]
@@ -1195,7 +1213,7 @@ async def test_info_logs_window_burst_and_discovery(env, caplog):
 
 
 async def test_periodic_turned_on_disconnected_bursts_immediately(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned()}))
     await c.start()
     await settle()
     await env.clock.advance(125)  # startup window ended
@@ -1209,7 +1227,7 @@ async def test_periodic_turned_on_disconnected_bursts_immediately(env):
 
 
 async def test_interval_change_alone_does_not_burst(env):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked(periodic=True, interval_min=5)}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned(periodic=True, interval_min=5)}))
     await c.start()
     await settle()
     await env.clock.advance(125)
@@ -1220,7 +1238,7 @@ async def test_interval_change_alone_does_not_burst(env):
 
 
 async def test_startup_window_merge_logs_once(env, caplog):
-    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked(periodic=True)}))
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: scanned(periodic=True)}))
     with caplog.at_level(logging.INFO, logger="btac"):
         await c.start()
         await settle()
@@ -1228,3 +1246,222 @@ async def test_startup_window_merge_logs_once(env, caplog):
         await settle()
     lines = [r.getMessage() for r in caplog.records if "window startup" in r.getMessage()]
     assert len(lines) == 1
+
+
+# --- direct connect (default): page the device by address, no discovery ---
+
+PAGE_TIMEOUT = BluezError("org.bluez.Error.Failed: Page Timeout")
+
+
+def connects(bus):
+    return [x for x in bus.log if isinstance(x, tuple)]
+
+
+async def test_direct_startup_connects_without_discovery(env):
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    await c.start()
+    await settle()
+    assert connects(env.bus) == [("connect", A, False, 15.0)]
+    assert "start" not in env.bus.log
+    st = await c.get_state()
+    assert st["devices"][0]["connected"] and st["window_ends_in"] is None
+    assert st["scanning"] is False
+
+
+async def test_direct_repeats_every_cycle_until_window_end(env):
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 50
+    await c.start()
+    await settle()
+    assert env.bus.connect_calls == [A]
+    await env.clock.advance(19)
+    assert env.bus.connect_calls == [A]
+    await env.clock.advance(1)
+    assert env.bus.connect_calls == [A, A]
+    st = await c.get_state()
+    assert st["window_ends_in"] == 100 and st["scanning"] is False
+    await env.clock.advance(100)  # window of 120 s: attempts at 0, 20, ... 100
+    assert len(env.bus.connect_calls) == 6
+    await env.clock.advance(60)
+    assert len(env.bus.connect_calls) == 6
+    assert (await c.get_state())["window_ends_in"] is None
+    assert "start" not in env.bus.log
+
+
+async def test_direct_failures_do_not_stop_attempts_then_connects(env):
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 4
+    await c.start()
+    await settle()
+    await env.clock.advance(80)
+    assert len(env.bus.connect_calls) == 5  # more than 3: no cap for direct targets
+    assert (await c.get_state())["devices"][0]["connected"]
+    await env.clock.advance(60)
+    assert len(env.bus.connect_calls) == 5
+
+
+async def test_direct_already_connected_not_attempted(env):
+    c = env.make([dev(A, "Headphones", connected=True), dev(B, "Speaker")],
+                 settings=Settings(devices={A: marked(periodic=True), B: marked()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 50
+    await c.start()
+    await settle()
+    await c.scan_now()
+    await settle()
+    await env.clock.advance(400)
+    assert A not in env.bus.connect_calls
+    assert B in env.bus.connect_calls
+
+
+async def test_direct_periodic_attempt_when_due(env):
+    c = env.make([dev(A, "Headphones")],
+                 settings=Settings(devices={A: marked(periodic=True, interval_min=5)}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 50
+    await c.start()
+    await settle()
+    await env.clock.advance(125)  # startup window: 6 attempts
+    assert len(env.bus.connect_calls) == 6
+    await env.clock.advance(174)
+    assert len(env.bus.connect_calls) == 6
+    await env.clock.advance(1)  # due at t0 + 300: a single attempt
+    assert len(env.bus.connect_calls) == 7
+    await env.clock.advance(299)
+    assert len(env.bus.connect_calls) == 7
+    await env.clock.advance(1)
+    assert len(env.bus.connect_calls) == 8
+    assert "start" not in env.bus.log
+
+
+async def test_direct_periodic_enabled_attempts_immediately(env):
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 6
+    await c.start()
+    await settle()
+    await env.clock.advance(125)  # startup window ended
+    n = len(env.bus.connect_calls)
+    await c.set_device_option(A, "periodic", True)
+    await settle()
+    assert len(env.bus.connect_calls) == n + 1
+    assert (await c.get_state())["devices"][0]["connected"]
+
+
+async def test_direct_powered_off_no_attempt(env):
+    c = env.make([dev(A, "Headphones")], powered=False, settings=Settings(devices={A: marked()}))
+    await c.start()
+    await settle()
+    await env.clock.advance(30)
+    assert env.bus.connect_calls == []
+    env.bus.powered = True
+    env.bus.push(PoweredChanged(True))
+    await settle()
+    assert env.bus.connect_calls == [A]
+
+
+async def test_direct_game_with_input_blocks_but_manual_works(env):
+    c = env.make([dev(A, "Headphones"), dev(D, "Gamepad", HID, connected=True)],
+                 settings=Settings(devices={A: marked(on_resume=True, periodic=True)}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 50
+    await c.start()
+    await settle()
+    assert env.bus.connect_calls == [A]
+    await c.set_game_running(True)
+    await settle()
+    env.bus.push(Resumed())
+    await settle()
+    await env.clock.advance(400)
+    assert env.bus.connect_calls == [A]
+    assert (await c.get_state())["window_ends_in"] is None
+    await c.scan_now()
+    await settle()
+    assert env.bus.connect_calls == [A, A]
+    assert "start" not in env.bus.log
+
+
+async def test_direct_no_concurrent_connects(env):
+    c = env.make([dev(A, "Headphones"), dev(B, "Speaker", OTHER)],
+                 settings=Settings(devices={A: marked(), B: marked()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 2
+    env.bus.connect_gate = asyncio.Event()
+    await c.start()
+    await settle()
+    assert env.bus.connect_calls == [A]  # B waits for A's attempt
+    st = await c.get_state()
+    assert st["scanning"] is True and st["window_ends_in"] == 120
+    await c.scan_now()
+    env.bus.push(Resumed())
+    await settle()
+    assert env.bus.connect_calls == [A]
+    env.bus.connect_gate.set()
+    await settle()
+    assert env.bus.connect_calls == [A, B]
+    assert env.bus.max_in_flight == 1
+    assert (await c.get_state())["scanning"] is False
+
+
+async def test_mixed_direct_and_pairing_only(env):
+    c = env.make([dev(A, "Headphones"), dev(B, "Speaker", OTHER)],
+                 settings=Settings(devices={A: marked(), B: scanned()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT]
+    await c.start()
+    await settle()
+    # A is paged directly (with discovery off), then discovery runs only for B
+    assert connects(env.bus) == [("connect", A, False, 15.0)]
+    assert env.bus.discovering
+    env.bus.push(Seen(A, -50))  # a direct target is not connected from discovery
+    await settle()
+    assert env.bus.connect_calls == [A]
+    env.bus.push(Seen(B, -50))
+    await settle()
+    assert connects(env.bus)[-1] == ("connect", B, False, 30.0)
+    assert not env.bus.discovering  # only A (direct) is left
+    await env.clock.advance(20)
+    assert env.bus.connect_calls == [A, B, A]
+    assert not env.bus.discovering
+
+
+async def test_direct_input_only_never_attempted(env):
+    c = env.make([dev(D, "Gamepad", HID)], settings=Settings(devices={D: marked()}))
+    await c.start()
+    await settle()
+    await c.scan_now()
+    await env.clock.advance(60)
+    assert env.bus.connect_calls == []
+
+
+async def test_direct_logs(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT]
+    await c.start()
+    await settle()
+    recs = [r for r in caplog.records if A in r.getMessage()]
+    msgs = [r.getMessage() for r in recs]
+    assert f"trying {A} (direct)" in msgs
+    fail = [r for r in recs if r.getMessage().startswith(f"connect to {A} failed:")]
+    assert len(fail) == 1 and fail[0].levelno == logging.INFO
+    assert "Page Timeout" in fail[0].getMessage()
+    assert "discovery started" not in [r.getMessage() for r in caplog.records]
+
+
+async def test_set_pairing_only_option(env):
+    c = env.make([dev(A, "Headphones")])
+    await c.start()
+    await settle()
+    with pytest.raises(ValueError):
+        await c.set_device_option(A, "pairing_only", "yes")
+    with pytest.raises(ValueError):
+        await c.set_device_option(A, "pairing_only", 1)
+    await c.set_device_option(A, "pairing_only", True)
+    assert load_settings(env.path).devices[A].pairing_only is True
+    assert (await c.get_state())["devices"][0]["cfg"]["pairing_only"] is True
+
+
+async def test_switching_to_pairing_only_mid_window_starts_discovery(env):
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_errors = [PAGE_TIMEOUT]
+    await c.start()
+    await settle()
+    assert not env.bus.discovering
+    await c.set_device_option(A, "pairing_only", True)
+    await settle()
+    assert env.bus.discovering

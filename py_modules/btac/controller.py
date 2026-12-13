@@ -8,8 +8,12 @@ Design:
   them fails with a bus error, the supervisor cancels the others, closes the
   bus, waits (5 s doubling up to 60 s while failures repeat), then reopens and
   takes a snapshot again, without opening a new window.
-- Only the loop makes discovery/connect calls. Events and frontend calls
-  change state, call `_replan()` (pure, no I/O) and wake the loop.
+- Only the loop makes discovery/connect calls, so there is never more than
+  one connect in flight. Events and frontend calls change state, call
+  `_replan()` (pure, no I/O) and wake the loop.
+- Direct targets (the default) are paged by address when the plan lists them
+  in `direct_due`; pairing_only targets are connected after a `Seen` during
+  the plugin's own discovery.
 - The loop sleeps until `plan.wake_at` or until woken (asyncio.Event), using
   the injected `sleep`, so tests can advance a fake clock.
 """
@@ -35,6 +39,8 @@ from .settings import (INTERVAL_CHOICES_MIN, WINDOW_CHOICES_S, DeviceCfg, Settin
 log = logging.getLogger("btac")
 
 CONNECT_TIMEOUT = 30.0
+# a page normally fails in ~5 s in BlueZ
+DIRECT_CONNECT_TIMEOUT = 15.0
 REOPEN_DELAY = 5.0
 # Consecutive failures when reopening (bus or unexpected): 5, 10, 20, 40, 60, 60... s
 UNEXPECTED_DELAY_MAX = 60.0
@@ -43,7 +49,8 @@ HEALTHY_SESSION_S = 60.0
 CARD_WAIT_S = 10
 # Errors meaning "the bus connection is gone": close, wait, reopen.
 BUS_ERRORS = (BusClosed, OSError, EOFError, RouterClosed)
-DEVICE_KEYS = ("autoconnect", "on_resume", "periodic", "interval_min", "profile")
+DEVICE_KEYS = ("autoconnect", "on_resume", "periodic", "interval_min", "profile",
+               "pairing_only")
 _IDLE = Plan(False, frozenset(), None, None)
 
 
@@ -80,6 +87,7 @@ class Controller:
         # what the scheduler sees: game running AND at least one BT input connected
         self._game_blocking = False
         self._discovering = False
+        self._attempting = False  # a direct connect attempt is in progress
         self._plan: Plan = _IDLE
         self._pending: str | None = None  # mac seen, waiting for the loop to call connect()
         self._wake = asyncio.Event()
@@ -226,7 +234,7 @@ class Controller:
         devices.sort(key=lambda x: (not x["connected"], x["name"].casefold(), x["mac"]))
         return {
             "powered": self._powered,
-            "scanning": self._discovering,
+            "scanning": self._discovering or self._attempting,
             "window_ends_in": (max(0, math.ceil(ends - self._clock()))
                                if ends is not None else None),
             "game_running": self._game,
@@ -504,6 +512,12 @@ class Controller:
                 await self._set_discovery(False)
                 await self._connect(mac)
                 continue
+            if self._powered and self._plan.direct_due:
+                mac = sorted(self._plan.direct_due)[0]
+                if mac not in self._connected:
+                    await self._set_discovery(False)
+                    await self._try_direct(mac)
+                    continue
             await self._set_discovery(self._powered and self._plan.discover)
             await self._emit_if_changed()
             await self._wait(self._plan.wake_at)
@@ -532,6 +546,26 @@ class Controller:
         except BluezError as e:
             log.warning("connect %s failed: %s", mac, e)
             return
+        log.info("connected %s", mac)
+        self._gen += 1
+        self._connected.add(mac)
+        self._sync_game()
+
+    async def _try_direct(self, mac: str) -> None:
+        self._scheduler.attempted(mac, self._clock())
+        log.info("trying %s (direct)", mac)
+        self._attempting = True
+        await self._emit_if_changed()
+        try:
+            await self._bus.connect(mac, timeout=DIRECT_CONNECT_TIMEOUT)
+        except BusClosed:
+            raise
+        except BluezError as e:
+            # the device is off, out of range or connected elsewhere: expected
+            log.info("connect to %s failed: %s", mac, e)
+            return
+        finally:
+            self._attempting = False
         log.info("connected %s", mac)
         self._gen += 1
         self._connected.add(mac)

@@ -5,6 +5,13 @@ A, B = "00:11:22:33:44:55", "00:11:22:33:44:66"
 
 
 def devs():
+    # discovery-based targets (pairing_only): the original behaviour
+    return {A: DeviceCfg(autoconnect=True, on_resume=True, pairing_only=True),
+            B: DeviceCfg(autoconnect=True, pairing_only=True)}
+
+
+def ddevs():
+    # direct targets (the default)
     return {A: DeviceCfg(autoconnect=True, on_resume=True), B: DeviceCfg(autoconnect=True)}
 
 
@@ -226,24 +233,24 @@ def test_burst_drops_periodic_off():
 def test_interval_change_reschedules_due():
     # regression: the due time kept the old interval (setdefault)
     s = Scheduler()
-    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=5)}
+    d = {A: DeviceCfg(autoconnect=True, pairing_only=True, periodic=True, interval_min=5)}
     assert s.plan(0, d, set()).wake_at == 300
-    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=2)}
+    d = {A: DeviceCfg(autoconnect=True, pairing_only=True, periodic=True, interval_min=2)}
     p = s.plan(60, d, set())
     assert not p.discover and p.wake_at == 120
     assert s.plan(120, d, set()).discover
     # shortening to an interval that is already due fires right away
     s2 = Scheduler()
-    d5 = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=5)}
+    d5 = {A: DeviceCfg(autoconnect=True, pairing_only=True, periodic=True, interval_min=5)}
     s2.plan(0, d5, set())
     assert s2.plan(150, d, set()).discover
 
 
 def test_interval_longer_postpones_due():
     s = Scheduler()
-    d2 = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=2)}
+    d2 = {A: DeviceCfg(autoconnect=True, pairing_only=True, periodic=True, interval_min=2)}
     s.plan(0, d2, set())
-    d10 = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=10)}
+    d10 = {A: DeviceCfg(autoconnect=True, pairing_only=True, periodic=True, interval_min=10)}
     p = s.plan(60, d10, set())
     assert not p.discover and p.wake_at == 600
 
@@ -295,3 +302,171 @@ def test_periodic_enabled_respects_game_block():
     assert not s.plan(10, d, set()).discover
     s.set_game_running(False)
     assert s.plan(20, d, set()).targets == {A}
+
+
+# --- direct connect (default): page by address, no discovery ---
+
+
+def test_direct_window_attempts_without_discovery():
+    s = Scheduler()
+    d = ddevs()
+    assert s.open_window("startup", 0, 120, d)
+    p = s.plan(0, d, set())
+    assert not p.discover and p.direct_due == {A, B} and p.window_ends_at == 120
+    s.attempted(A, 0)
+    assert s.plan(0, d, set()).direct_due == {B}
+    s.attempted(B, 1)
+    p = s.plan(1, d, set())
+    assert not p.discover and p.direct_due == frozenset() and p.wake_at == 20
+    assert s.plan(20, d, set()).direct_due == {A, B}
+
+
+def test_direct_attempt_repeats_every_cycle_until_window_end():
+    s = Scheduler()
+    d = {A: DeviceCfg(autoconnect=True)}
+    s.open_window("startup", 0, 120, d)
+    for k in range(6):  # 0, 20, ... 100: failures never exhaust a direct target
+        t = 20 * k
+        assert s.plan(t, d, set()).direct_due == {A}, t
+        s.attempted(A, t)
+        p = s.plan(t + 5, d, set())
+        assert p.direct_due == frozenset() and p.wake_at == t + 20
+    p = s.plan(120, d, set())
+    assert p.direct_due == frozenset() and p.window_ends_at is None and p.wake_at is None
+
+
+def test_direct_late_attempt_still_counts_for_its_cycle():
+    # the loop was busy (another attempt): the target is attempted late in the same cycle
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("startup", 0, 120, d)
+    s.attempted(A, 0)
+    assert s.plan(15, d, set()).direct_due == {B}
+    s.attempted(B, 15)
+    assert s.plan(16, d, set()).direct_due == frozenset()
+    assert s.plan(20, d, set()).direct_due == {A, B}
+
+
+def test_direct_connected_not_due_and_window_ends():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("startup", 0, 120, d)
+    assert s.plan(0, d, {A}).direct_due == {B}
+    p = s.plan(1, d, {A, B})
+    assert p.direct_due == frozenset() and p.window_ends_at is None
+
+
+def test_direct_target_never_connects_from_seen():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("startup", 0, 120, d)
+    s.plan(0, d, set())
+    assert not s.may_connect(A)
+
+
+def test_direct_manual_restarts_cycle():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("startup", 0, 120, d)
+    s.attempted(A, 0)
+    s.attempted(B, 0)
+    assert s.plan(5, d, set()).direct_due == frozenset()
+    s.open_window("manual", 5, 120, d)
+    p = s.plan(5, d, set())
+    assert p.direct_due == {A, B} and p.window_ends_at == 125
+
+
+def test_direct_periodic_single_attempt_when_due():
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=5)}
+    s = Scheduler()
+    p = s.plan(0, d, set())
+    assert p.direct_due == frozenset() and p.wake_at == 300
+    p = s.plan(300, d, set())
+    assert not p.discover and p.direct_due == {A} and p.window_ends_at is None
+    s.attempted(A, 300)
+    p = s.plan(301, d, set())
+    assert p.direct_due == frozenset() and not p.discover and p.wake_at == 600
+    assert s.plan(600, d, set()).direct_due == {A}
+
+
+def test_direct_periodic_pending_dropped_when_connected():
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=5)}
+    s = Scheduler()
+    s.plan(0, d, set())
+    assert s.plan(300, d, set()).direct_due == {A}
+    assert s.plan(301, d, {A}).direct_due == frozenset()
+    assert s.plan(302, d, set()).direct_due == frozenset()  # next one after the interval
+
+
+def test_direct_periodic_enabled_attempts_immediately():
+    d = ddevs()
+    s = Scheduler()
+    s.plan(0, d, set())
+    d[A].periodic = True
+    s.periodic_enabled(A, 50)
+    p = s.plan(50, d, set())
+    assert p.direct_due == {A} and not p.discover
+    s.attempted(A, 50)
+    assert s.plan(51, d, set()).direct_due == frozenset()
+    assert s.plan(350, d, set()).direct_due == {A}
+
+
+def test_direct_blocked_by_game_but_manual_works():
+    d = ddevs()
+    d[A].periodic = True
+    s = Scheduler()
+    s.plan(0, d, set())
+    s.open_window("startup", 0, 120, d)
+    s.set_game_running(True)
+    assert s.plan(1, d, set()).direct_due == frozenset()
+    assert not s.open_window("resume", 2, 120, d)
+    assert s.plan(400, d, set()).direct_due == frozenset()  # periodic suppressed
+    assert s.open_window("manual", 401, 120, d)
+    assert s.plan(401, d, set()).direct_due == {A, B}
+
+
+def test_direct_periodic_pending_dropped_when_game_starts():
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=5)}
+    s = Scheduler()
+    s.plan(0, d, set())
+    assert s.plan(300, d, set()).direct_due == {A}
+    s.set_game_running(True)
+    assert s.plan(301, d, set()).direct_due == frozenset()
+
+
+def test_mixed_direct_and_pairing_only():
+    d = {A: DeviceCfg(autoconnect=True),
+         B: DeviceCfg(autoconnect=True, pairing_only=True)}
+    s = Scheduler()
+    s.open_window("startup", 0, 120, d)
+    p = s.plan(0, d, set())
+    assert p.discover and p.direct_due == {A} and p.targets == {A, B}
+    assert not s.may_connect(A)
+    s.attempted(A, 0)
+    for _ in range(3):
+        assert s.may_connect(B)
+    p = s.plan(1, d, set())
+    # B used up its attempts: discovery stops, A keeps being attempted
+    assert not p.discover and p.direct_due == frozenset() and p.window_ends_at == 120
+    assert p.wake_at == 20
+    assert s.plan(20, d, set()).direct_due == {A}
+
+
+def test_only_direct_targets_never_discover():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("startup", 0, 120, d)
+    for t in range(0, 120, 3):
+        assert not s.plan(t, d, set()).discover
+
+
+def test_direct_periodic_with_pairing_only_burst_running():
+    # a running discovery burst does not hold back a due direct attempt
+    d = {A: DeviceCfg(autoconnect=True, periodic=True, interval_min=5),
+         B: DeviceCfg(autoconnect=True, pairing_only=True, periodic=True, interval_min=2)}
+    s = Scheduler()
+    s.plan(0, d, set())
+    p = s.plan(120, d, set())
+    assert p.discover and p.targets == {B} and p.direct_due == frozenset()
+    p = s.plan(300, d, set())
+    assert p.direct_due == {A}

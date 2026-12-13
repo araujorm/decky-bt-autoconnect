@@ -46,6 +46,9 @@ class DeviceCfg:
     periodic: bool = False
     interval_min: int = DEFAULT_INTERVAL_MIN
     profile: str | None = None
+    # True: only connect after seeing the device in the plugin's own discovery
+    # (i.e. in pairing mode). False (default): page the device directly by address.
+    pairing_only: bool = False
 
 
 def default_cfg(audio: bool) -> DeviceCfg:
@@ -67,6 +70,8 @@ def _device_from_dict(d: dict) -> DeviceCfg:
     cfg = DeviceCfg(**{k: v for k, v in d.items() if k in names})
     if cfg.interval_min not in INTERVAL_CHOICES_MIN:
         cfg.interval_min = DEFAULT_INTERVAL_MIN
+    if not isinstance(cfg.pairing_only, bool):
+        cfg.pairing_only = False
     return cfg
 
 

@@ -1,4 +1,15 @@
-"""Pure logic for search windows, periodic bursts and attempts (no I/O, time comes via `now`)."""
+"""Pure logic for search windows, periodic bursts and attempts (no I/O, time comes via `now`).
+
+Two kinds of target:
+- direct (the default): the controller pages the device by address
+  (Device1.Connect) without any discovery. Inside a window there is one
+  attempt per duty cycle (at the start of the cycle, or as soon as the
+  controller is free), until connected or the window ends; failures do not
+  use up anything. A periodic "burst" of a direct target is one attempt.
+- pairing_only: the old behaviour. Discovery runs in the on-phase of the duty
+  cycle (or during a periodic burst) and the device is connected only after
+  it is seen, with at most `max_attempts` per window/burst.
+"""
 from __future__ import annotations
 
 import math
@@ -16,6 +27,8 @@ class Plan:
     targets: frozenset[str]
     wake_at: float | None
     window_ends_at: float | None
+    # direct targets for which a connect attempt is due now
+    direct_due: frozenset[str] = frozenset()
 
 
 class _Window:
@@ -28,6 +41,11 @@ class _Window:
 
 def eligible_all(devices: dict[str, DeviceCfg]) -> list[str]:
     return [m for m, c in devices.items() if c.autoconnect and c.periodic]
+
+
+def _scanned(devices: dict[str, DeviceCfg]) -> set[str]:
+    """Targets that are only connected after being seen in discovery."""
+    return {m for m, c in devices.items() if c.pairing_only}
 
 
 class Scheduler:
@@ -45,9 +63,14 @@ class Scheduler:
         # change takes effect immediately
         self._since: dict[str, float] = {}
         self._attempts: dict[str, int] = {}
+        # pairing_only targets that a Seen may connect right now
         self._active: frozenset[str] = frozenset()
+        # start of the last direct attempt per device
+        self._last_try: dict[str, float] = {}
+        # direct devices whose periodic attempt is due and not made yet
+        self._periodic_direct: set[str] = set()
         self._game = False
-        # last periodic burst opened (start, targets), for the controller to log
+        # last periodic discovery burst opened (start, targets), for the controller to log
         self.last_burst: tuple[float, frozenset[str]] | None = None
         # macs whose periodic option was just switched on (immediate burst if disconnected)
         self._flipped: set[str] = set()
@@ -100,6 +123,12 @@ class Scheduler:
             self._window = None
             self._burst_end = None
             self._burst_targets = set()
+            self._periodic_direct = set()
+
+    def attempted(self, mac: str, now: float) -> None:
+        """The controller started a direct connect attempt on `mac`."""
+        self._last_try[mac] = now
+        self._periodic_direct.discard(mac)
 
     def plan(self, now: float, devices: dict[str, DeviceCfg], connected: set[str]) -> Plan:
         # due times of the periodic devices
@@ -122,10 +151,12 @@ class Scheduler:
             w.targets = {m: nr for m, nr in w.targets.items()
                          if m in devices and devices[m].autoconnect
                          and (devices[m].on_resume or not nr)}
-        self._burst_targets &= set(eligible_all(devices))
+        scanned = _scanned(devices)
+        self._burst_targets &= set(eligible_all(devices)) & scanned
+        self._periodic_direct &= eligible.keys() - scanned
 
         # expire window / burst (targets that used up their attempts no longer count)
-        done = connected | self._exhausted()
+        done = connected | self._exhausted(scanned)
         if w is not None and (now >= w.end or not (w.targets.keys() - done)):
             self._window = w = None
         if self._burst_end is not None and (
@@ -133,10 +164,16 @@ class Scheduler:
             self._burst_end = None
             self._burst_targets = set()
 
-        # open a periodic burst
-        if not self._game and self._burst_end is None:
+        if not self._game:
             due_now = {m for m, t in due.items() if now >= t}
-            if due_now:
+            # periodic direct targets: one attempt each, not held back by a burst
+            for m in due_now - scanned:
+                self._periodic_direct.add(m)
+                self._since[m] = now
+                due[m] = now + eligible[m].interval_min * 60
+            # open a periodic discovery burst for the pairing_only ones
+            due_now &= scanned
+            if due_now and self._burst_end is None:
                 self._burst_end = now + self.periodic_burst
                 self._burst_targets = due_now
                 self.last_burst = (now, frozenset(due_now))
@@ -144,36 +181,55 @@ class Scheduler:
                     self._since[m] = now
                     due[m] = now + eligible[m].interval_min * 60
                     self._attempts[m] = 0
-            done = connected | self._exhausted()
+                done = connected | self._exhausted(scanned)
 
         targets: set[str] = set()
+        scan: set[str] = set()
+        direct_due: set[str] = set()
         discover = False
         wakes: list[float] = []
         window_ends_at = None
         if w is not None:
-            targets |= w.targets.keys() - done
-            elapsed = now - w.start
+            active = w.targets.keys() - done
+            targets |= active
             cycle = self.burst_on + self.burst_off
-            k = math.floor(elapsed / cycle)
-            if elapsed - k * cycle < self.burst_on:
-                discover = True
-                boundary = w.start + k * cycle + self.burst_on
-            else:
-                boundary = w.start + (k + 1) * cycle
-            wakes += [min(boundary, w.end), w.end]
+            k = math.floor((now - w.start) / cycle)
+            cycle_start = w.start + k * cycle
+            if active & scanned:
+                scan |= active & scanned
+                if now - cycle_start < self.burst_on:
+                    discover = True
+                    boundary = cycle_start + self.burst_on
+                else:
+                    boundary = cycle_start + cycle
+                wakes.append(min(boundary, w.end))
+            for m in active - scanned:
+                # one attempt per cycle; a late one (controller busy) still counts
+                if self._last_try.get(m, -math.inf) < cycle_start:
+                    direct_due.add(m)
+                else:
+                    wakes.append(min(cycle_start + cycle, w.end))
+            wakes.append(w.end)
             window_ends_at = w.end
         if self._burst_end is not None:
+            scan |= self._burst_targets - done
             targets |= self._burst_targets - done
             discover = True
             wakes.append(self._burst_end)
+        pending = self._periodic_direct - connected
+        direct_due |= pending
+        targets |= pending
         if not self._game:
             wakes += [t for t in due.values() if t > now]
 
-        self._active = frozenset(targets)
-        return Plan(discover, self._active, min(wakes) if wakes else None, window_ends_at)
+        self._active = frozenset(scan)
+        return Plan(discover, frozenset(targets), min(wakes) if wakes else None,
+                    window_ends_at, frozenset(direct_due))
 
-    def _exhausted(self) -> set[str]:
-        return {m for m, n in self._attempts.items() if n >= self.max_attempts}
+    def _exhausted(self, scanned: set[str]) -> set[str]:
+        # only pairing_only targets have an attempt cap
+        return {m for m, n in self._attempts.items()
+                if n >= self.max_attempts and m in scanned}
 
     def may_connect(self, mac: str) -> bool:
         if mac not in self._active:

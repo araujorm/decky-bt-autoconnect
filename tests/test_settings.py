@@ -78,3 +78,30 @@ def test_non_dict_root_gives_defaults(tmp_path):
     p = _write(tmp_path, '[1, 2]')
     assert load_settings(p) == Settings()
     assert (tmp_path / "s.json.bad").exists()
+
+
+# --- pairing_only ---
+
+
+def test_pairing_only_defaults_false():
+    assert DeviceCfg().pairing_only is False
+    assert default_cfg(True).pairing_only is False and default_cfg(False).pairing_only is False
+
+
+def test_pairing_only_missing_in_file_loads_false(tmp_path):
+    p = _write(tmp_path, '{"devices": {"AA:BB:CC:DD:EE:FF": {"autoconnect": true, "periodic": true}}}')
+    cfg = load_settings(p).devices["AA:BB:CC:DD:EE:FF"]
+    assert cfg.pairing_only is False and cfg.autoconnect is True
+
+
+def test_pairing_only_roundtrip(tmp_path):
+    p = tmp_path / "s.json"
+    s = Settings()
+    s.devices["00:11:22:33:44:55"] = DeviceCfg(autoconnect=True, pairing_only=True)
+    save_settings(str(p), s)
+    assert load_settings(str(p)).devices["00:11:22:33:44:55"].pairing_only is True
+
+
+def test_pairing_only_non_bool_in_file_resets(tmp_path):
+    p = _write(tmp_path, '{"devices": {"AA:BB:CC:DD:EE:FF": {"pairing_only": "yes"}}}')
+    assert load_settings(p).devices["AA:BB:CC:DD:EE:FF"].pairing_only is False
