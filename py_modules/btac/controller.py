@@ -549,6 +549,10 @@ class Controller:
             log.warning("connect %s failed: %s", mac, e)
             return
         log.info("connected %s", mac)
+        self._mark_connected(mac)
+
+    def _mark_connected(self, mac: str) -> None:
+        """A connect call of ours succeeded (or found the device connected)."""
         self._gen += 1
         self._connected.add(mac)
         self._sync_game()
@@ -567,22 +571,21 @@ class Controller:
                 # it connected on its own (or via another path) meanwhile
                 log.info("%s connected meanwhile", mac)
                 if mac not in self._connected:
-                    self._gen += 1
-                    self._connected.add(mac)
-                    self._sync_game()
+                    self._mark_connected(mac)
             elif "InProgress" in str(e):
                 # a previous Connect (or the device itself) is still at it
                 log.debug("connect to %s already in progress", mac)
             else:
-                # the device is off, out of range or connected elsewhere: expected
+                # the device is off, out of range or connected elsewhere:
+                # expected. A ConnectedChanged already handled counts as
+                # "connected meanwhile" above (checked right before logging);
+                # one still on its way cannot be seen here.
                 log.info("connect to %s failed: %s", mac, e)
             return
         finally:
             self._attempting = False
         log.info("connected %s", mac)
-        self._gen += 1
-        self._connected.add(mac)
-        self._sync_game()
+        self._mark_connected(mac)
 
     async def _wait(self, wake_at: float | None) -> None:
         waker = asyncio.ensure_future(self._wake.wait())
