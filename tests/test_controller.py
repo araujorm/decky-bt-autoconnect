@@ -380,6 +380,7 @@ async def test_resume_opens_resume_window(env):
     assert not env.bus.discovering
     env.bus.push(Resumed())
     await settle()
+    await env.clock.advance(3)  # resume settle
     assert env.bus.discovering
     env.bus.push(Seen(B, -50))
     await settle()
@@ -765,6 +766,7 @@ async def test_resume_while_unpowered_opens_resume_window_on_power(env):
     env.bus.powered = True
     env.bus.push(PoweredChanged(True))
     await settle()
+    await env.clock.advance(3)  # resume settle
     assert env.bus.discovering
     assert (await c.get_state())["window_ends_in"] == 110
     env.bus.push(Seen(B, -50))
@@ -939,6 +941,7 @@ async def test_game_without_input_keeps_windows_and_duty_cycle(env):
     assert not env.bus.discovering
     env.bus.push(Resumed())
     await settle()
+    await env.clock.advance(3)  # resume settle
     assert env.bus.discovering
     env.bus.push(Seen(A, -50))
     await settle()
@@ -1018,6 +1021,7 @@ async def test_last_input_disconnects_mid_game_triggers_valid_again(env):
     assert not env.bus.discovering and st["window_ends_in"] is None
     env.bus.push(Resumed())
     await settle()
+    await env.clock.advance(3)  # resume settle
     assert env.bus.discovering
 
 
@@ -1035,6 +1039,7 @@ async def test_game_ends_with_input_connected_unblocks(env):
     assert not env.bus.discovering  # does not reopen
     env.bus.push(Resumed())
     await settle()
+    await env.clock.advance(3)  # resume settle
     assert env.bus.discovering
 
 
@@ -1683,3 +1688,18 @@ async def test_direct_connected_event_during_failed_attempt(env, caplog):
     msgs = [r.getMessage() for r in caplog.records]
     assert not any(m.startswith(f"connect to {A} failed") for m in msgs)
     assert f"{A} connected meanwhile" in msgs
+
+
+async def test_resume_direct_attempt_waits_settle(env):
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked(on_resume=True)}))
+    env.bus.connect_errors = [PAGE_TIMEOUT] * 50
+    await c.start()
+    await settle()
+    await env.clock.advance(130)  # startup window over
+    n = len(env.bus.connect_calls)
+    env.bus.push(Resumed())
+    await settle()
+    await env.clock.advance(2.9)
+    assert len(env.bus.connect_calls) == n  # nothing before the settle delay
+    await env.clock.advance(0.1)
+    assert len(env.bus.connect_calls) == n + 1

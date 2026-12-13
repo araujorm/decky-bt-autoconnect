@@ -30,6 +30,11 @@ from .settings import DeviceCfg
 
 Trigger = Literal["startup", "resume", "manual"]
 
+# After a resume the radio/controller is not ready at once (BlueZ itself waits
+# ResumeDelay before reconnecting): a new resume window only starts working
+# (first direct attempt / discovery) this long after it is opened.
+RESUME_SETTLE_S = 3.0
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -105,17 +110,19 @@ class Scheduler:
                    if c.autoconnect and (c.on_resume or not need_resume)}
         if not targets:
             return False
-        end = now + window_s
         w = self._window
         if w is not None and now >= w.end:
             w = self._window = None
         if w is not None:
+            end = now + window_s
             for m, nr in targets.items():
                 if m in w.targets:
                     w.targets[m] = w.targets[m] and nr
                 else:
                     w.targets[m] = nr
                     self._attempts[m] = 0  # just joined: attempts for this window
+            if not need_resume and w.start > now:
+                w.start = now  # a startup/manual trigger must not wait for the settle
             if trigger == "manual":
                 # "search now": restart the on/off phase and give 3 fresh attempts
                 # (a direct target still keeps one cycle between its attempts)
@@ -126,7 +133,8 @@ class Scheduler:
             w.end = max(w.end, end)
         else:
             self.last_window_effect = "new"
-            self._window = _Window(now, end, targets)
+            start = now + RESUME_SETTLE_S if need_resume else now
+            self._window = _Window(start, start + window_s, targets)
             for m in targets:
                 self._attempts[m] = 0
         return True
@@ -209,6 +217,12 @@ class Scheduler:
         wakes: list[float] = []
         window_ends_at = None
         scanning = False
+        if w is not None and now < w.start:
+            # resume window still settling: targets shown, nothing runs yet
+            targets |= w.targets.keys() - done
+            wakes += [w.start, w.end]
+            window_ends_at = w.end
+            w = None
         if w is not None:
             active = w.targets.keys() - done
             targets |= active

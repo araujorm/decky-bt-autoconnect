@@ -587,7 +587,7 @@ def test_mixed_periodic_direct_waits_for_off_phase():
          C: DeviceCfg(autoconnect=True, on_resume=False, periodic=True, interval_min=1)}
     s = Scheduler()
     s.plan(0, d, set())
-    assert s.open_window("resume", 55, 120, d)
+    assert s.open_window("startup", 55, 120, d)
     p = s.plan(55, d, set())
     assert p.discover and p.direct_due == frozenset()
     p = s.plan(60, d, set())
@@ -634,3 +634,61 @@ def test_periodic_direct_only_keeps_spacing():
     p = s.plan(60, d, set())
     assert p.direct_due == frozenset() and p.wake_at == 70
     assert s.plan(70, d, set()).direct_due == {A}
+
+
+# --- resume settle delay ---
+
+
+def test_resume_waits_settle_before_direct_attempt():
+    s = Scheduler()
+    d = ddevs()
+    assert s.open_window("resume", 100, 120, d)
+    p = s.plan(100, d, set())
+    assert p.direct_due == frozenset() and not p.discover and p.wake_at == 103
+    assert s.plan(102.9, d, set()).direct_due == frozenset()
+    assert s.plan(103, d, set()).direct_due == {A}
+
+
+def test_resume_waits_settle_before_discovery():
+    s = Scheduler()
+    d = devs()
+    s.open_window("resume", 100, 120, d)
+    p = s.plan(100, d, set())
+    assert not p.discover and p.wake_at == 103
+    assert not s.plan(102, d, set()).discover
+    assert s.plan(103, d, set()).discover
+
+
+def test_resume_window_keeps_full_length_after_settle():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("resume", 100, 120, d)
+    assert s.plan(103, d, set()).window_ends_at == 223
+
+
+def test_startup_and_manual_not_delayed():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("startup", 100, 120, d)
+    assert s.plan(100, d, set()).direct_due == {A, B}
+    s = Scheduler()
+    s.open_window("manual", 100, 120, d)
+    assert s.plan(100, d, set()).direct_due == {A, B}
+
+
+def test_resume_during_running_startup_window_does_not_pause_it():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("startup", 0, 120, d)
+    s.attempted(A, 0)
+    s.attempted(B, 1)
+    s.open_window("resume", 20, 120, d)
+    assert s.plan(20, d, set()).direct_due == {A}
+
+
+def test_startup_or_manual_during_pending_resume_window_starts_now():
+    s = Scheduler()
+    d = ddevs()
+    s.open_window("resume", 100, 120, d)
+    s.open_window("startup", 101, 120, d)
+    assert s.plan(101, d, set()).direct_due == {A, B}
