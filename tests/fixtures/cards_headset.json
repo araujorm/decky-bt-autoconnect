@@ -1,0 +1,106 @@
+[
+  {
+    "name": "bluez_card.00_11_22_33_44_55",
+    "active_profile": "a2dp-sink-aptx",
+    "profiles": {
+      "off": {
+        "description": "Off",
+        "available": true
+      },
+      "a2dp-sink-sbc": {
+        "description": "High Fidelity Playback (A2DP Sink, codec SBC)",
+        "available": true
+      },
+      "a2dp-sink-sbc_xq": {
+        "description": "High Fidelity Playback (A2DP Sink, codec SBC-XQ)",
+        "available": true
+      },
+      "a2dp-sink-aptx": {
+        "description": "High Fidelity Playback (A2DP Sink, codec aptX)",
+        "available": true
+      },
+      "a2dp-sink": {
+        "description": "High Fidelity Playback (A2DP Sink, codec aptX HD)",
+        "available": true
+      },
+      "a2dp-sink-aptx_ll": {
+        "description": "High Fidelity Playback (A2DP Sink, codec aptX-LL)",
+        "available": true
+      },
+      "a2dp-sink-aptx_ll_duplex": {
+        "description": "High Fidelity Duplex (A2DP Source/Sink, codec aptX-LL)",
+        "available": true
+      },
+      "a2dp-sink-faststream": {
+        "description": "High Fidelity Playback (A2DP Sink, codec FastStream)",
+        "available": true
+      },
+      "a2dp-sink-faststream_duplex": {
+        "description": "High Fidelity Duplex (A2DP Source/Sink, codec FastStream)",
+        "available": true
+      },
+      "headset-head-unit-cvsd": {
+        "description": "Headset Head Unit (HSP/HFP, codec CVSD)",
+        "available": true
+      },
+      "headset-head-unit": {
+        "description": "Headset Head Unit (HSP/HFP, codec MSBC)",
+        "available": true
+      }
+    }
+  },
+  {
+    "name": "alsa_card.pci-0000_01_00.1",
+    "active_profile": "output:hdmi-stereo-extra1",
+    "profiles": {
+      "off": {
+        "description": "Off",
+        "available": true
+      },
+      "output:hdmi-stereo": {
+        "description": "Digital Stereo (HDMI) Output",
+        "available": false
+      },
+      "output:hdmi-stereo-extra1": {
+        "description": "Digital Stereo (HDMI 2) Output",
+        "available": true
+      },
+      "output:hdmi-stereo-extra2": {
+        "description": "Digital Stereo (HDMI 3) Output",
+        "available": false
+      },
+      "output:hdmi-stereo-extra3": {
+        "description": "Digital Stereo (HDMI 4) Output",
+        "available": false
+      },
+      "output:hdmi-surround": {
+        "description": "Digital Surround 5.1 (HDMI) Output",
+        "available": false
+      },
+      "output:hdmi-surround71": {
+        "description": "Digital Surround 7.1 (HDMI) Output",
+        "available": false
+      },
+      "output:hdmi-surround-extra2": {
+        "description": "Digital Surround 5.1 (HDMI 3) Output",
+        "available": false
+      },
+      "output:hdmi-surround71-extra2": {
+        "description": "Digital Surround 7.1 (HDMI 3) Output",
+        "available": false
+      },
+      "output:hdmi-surround-extra3": {
+        "description": "Digital Surround 5.1 (HDMI 4) Output",
+        "available": false
+      },
+      "output:hdmi-surround71-extra3": {
+        "description": "Digital Surround 7.1 (HDMI 4) Output",
+        "available": false
+      },
+      "pro-audio": {
+        "description": "Pro Audio",
+        "available": true
+      }
+    }
+  }
+]

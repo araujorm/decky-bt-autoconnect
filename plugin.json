@@ -1,0 +1,1 @@
+{"name": "BT Autoconnect", "author": "Rodrigo Araujo", "flags": [], "api_version": 1, "publish": {"tags": ["bluetooth"], "description": "Automatically connects already-paired Bluetooth devices when they show up in a discovery, e.g. headphones put in pairing mode.", "image": ""}}

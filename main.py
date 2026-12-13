@@ -1,0 +1,103 @@
+import logging
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "py_modules"))
+
+import decky  # noqa: E402
+from btac.audio import PactlAudio  # noqa: E402
+from btac.bluez import BluezBus  # noqa: E402
+from btac.controller import Controller  # noqa: E402
+
+
+class _DeckyLogHandler(logging.Handler):
+    """Re-emits btac log records into decky.logger."""
+
+    def emit(self, record):
+        try:
+            decky.logger.log(record.levelno, record.getMessage(), exc_info=record.exc_info)
+        except Exception:
+            pass
+
+
+def _forward_logging():
+    log = logging.getLogger("btac")
+    log.setLevel(logging.INFO)
+    if not any(isinstance(h, _DeckyLogHandler) for h in log.handlers):
+        log.addHandler(_DeckyLogHandler())
+    log.propagate = False
+
+
+class Plugin:
+    controller = None
+
+    async def _main(self):
+        _forward_logging()
+        os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
+
+        async def emit(state):
+            await decky.emit("bt_state", state)
+
+        self.controller = Controller(
+            BluezBus(),
+            PactlAudio(),
+            os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json"),
+            emit=emit,
+        )
+        await self.controller.start()
+        decky.logger.info("BT Autoconnect loaded")
+
+    async def _unload(self):
+        if self.controller is not None:
+            await self.controller.stop()
+        decky.logger.info("BT Autoconnect unloaded")
+
+    async def _uninstall(self):
+        decky.logger.info("BT Autoconnect uninstalled")
+
+    def _ctl(self, name):
+        if self.controller is None:
+            decky.logger.warning("%s ignored: backend not running", name)
+        return self.controller
+
+    async def get_state(self):
+        if self.controller is None:
+            return {"error": "backend_not_running"}
+        return await self.controller.get_state()
+
+    async def set_device_option(self, mac, key, value):
+        c = self._ctl("set_device_option")
+        if c is None:
+            return False
+        try:
+            await c.set_device_option(mac, key, value)
+            return True
+        except ValueError as e:
+            decky.logger.warning("set_device_option rejected: %s", e)
+            return False
+
+    async def scan_now(self):
+        c = self._ctl("scan_now")
+        if c is not None:
+            await c.scan_now()
+
+    async def set_window_s(self, seconds):
+        c = self._ctl("set_window_s")
+        if c is None:
+            return False
+        try:
+            await c.set_window_s(seconds)
+            return True
+        except ValueError as e:
+            decky.logger.warning("set_window_s rejected: %s", e)
+            return False
+
+    async def frontend_loaded(self):
+        c = self._ctl("frontend_loaded")
+        if c is not None:
+            await c.frontend_loaded()
+
+    async def set_game_running(self, running):
+        c = self._ctl("set_game_running")
+        if c is not None:
+            await c.set_game_running(running)
