@@ -10,10 +10,12 @@ By default the plugin connects directly: it asks BlueZ to connect to the device 
 
 Some headphones can only hold one connection: a direct connect would take them away from the phone or PC they are currently connected to. For those, turn on "Only when in pairing mode". The plugin then runs a discovery itself and only connects the device after it actually sees it, i.e. when you put it in pairing mode, so it never steals it from another host.
 
+Upgrading from an earlier version: devices already marked for autoconnect now connect directly; for headphones that hold only one connection, turn on "Only when in pairing mode" to avoid taking them from another device.
+
 ## Features
 
 - Per-device options: autoconnect, connect on resume, optional periodic search, and "Only when in pairing mode".
-- A search window (60, 120 or 300 s) opens on Steam start, on resume from suspend, and on demand with "Search now". During the window each device is tried once every 20 s until it connects or the window ends (direct connect), or a discovery runs in 10 s on / 10 s off cycles (pairing mode only devices).
+- A search window (60, 120 or 300 s) opens on Steam start, on resume from suspend, and on demand with "Search now". During the window each device is tried once every 20 s until it connects or the window ends (direct connect), or a discovery runs in 10 s on / 10 s off cycles (pairing mode only devices). When both kinds are searched for, direct attempts wait for the off phase so they do not take radio time from the discovery.
 - Optional periodic search per device, with a configurable interval (1 to 15 min): one direct connect attempt, or a short discovery for pairing mode only devices.
 - Game-aware: while a game is running and a Bluetooth input device (gamepad, keyboard) is connected, automatic searching is paused. "Search now" still works.
 - Audio devices: choose the profile / codec (any PipeWire card profile reported by pactl) that is applied after connecting.

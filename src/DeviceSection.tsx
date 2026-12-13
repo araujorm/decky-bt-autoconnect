@@ -1,10 +1,10 @@
 import { DropdownItem, PanelSectionRow, ToggleField } from "@decky/ui";
-import { BtDeviceState, setDeviceOption } from "./backend";
+import { BtDeviceState, DeviceCfg, setDeviceOption } from "./backend";
 import { t } from "./i18n";
 
 const INTERVALS = [1, 2, 5, 10, 15].map((m) => ({ data: m, label: `${m} min` }));
 
-function set(mac: string, key: string, value: boolean | number | string | null) {
+function set(mac: string, key: keyof DeviceCfg, value: boolean | number | string | null) {
   setDeviceOption(mac, key, value)
     .then((ok) => {
       if (!ok) console.warn(`[btac] set_device_option(${key}) devolveu false`);
