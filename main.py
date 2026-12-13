@@ -37,10 +37,20 @@ def _dump_tasks():
     loop = asyncio.get_running_loop()
     lines = [f"task dump: loop.time={loop.time():.1f} monotonic={time.monotonic():.1f} "
              f"timers={len(getattr(loop, '_scheduled', []))}"]
+    for h in sorted(getattr(loop, "_scheduled", []), key=lambda h: h.when()):
+        lines.append(f"timer in {h.when() - loop.time():.1f}s cancelled={h.cancelled()} {h!r}"[:300])
     for t in asyncio.all_tasks(loop):
         buf = io.StringIO()
         t.print_stack(limit=20, file=buf)
-        lines.append(f"--- {t.get_name()} done={t.done()}\n{buf.getvalue().rstrip()}")
+        # print_stack only shows the outermost frame of a suspended coroutine:
+        # follow the await chain by hand
+        chain, c = [], t.get_coro()
+        while c is not None and len(chain) < 30:
+            f = getattr(c, "cr_frame", None) or getattr(c, "ag_frame", None) or getattr(c, "gi_frame", None)
+            if f is not None:
+                chain.append(f"{f.f_code.co_filename.rsplit('/', 1)[-1]}:{f.f_lineno} {f.f_code.co_name}")
+            c = getattr(c, "cr_await", None) or getattr(c, "ag_await", None) or getattr(c, "gi_yieldfrom", None)
+        lines.append(f"--- {t.get_name()} done={t.done()} awaits: {' > '.join(chain)}\n{buf.getvalue().rstrip()}")
     decky.logger.warning("\n".join(lines))
 
 
