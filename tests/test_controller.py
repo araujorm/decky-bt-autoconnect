@@ -1666,15 +1666,73 @@ async def test_direct_already_connected_error_not_logged_as_failure(env, caplog)
     assert f"{A} connected meanwhile" in msgs
 
 
-async def test_direct_in_progress_logged_at_debug(env, caplog):
+async def test_direct_in_progress_logged_at_info(env, caplog):
     caplog.set_level(logging.DEBUG, logger="btac")
     c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
     env.bus.connect_errors = [BluezError("org.bluez.Error.InProgress: In Progress")]
     await c.start()
     await settle()
-    recs = [r for r in caplog.records if A in r.getMessage() and "progress" in r.getMessage()]
-    assert recs and all(r.levelno == logging.DEBUG for r in recs)
+    recs = [r for r in caplog.records if r.getMessage()
+            == f"{A}: a connection is already in progress (BlueZ or the device)"]
+    assert len(recs) == 1 and recs[0].levelno == logging.INFO
     assert not any(r.getMessage().startswith(f"connect to {A} failed") for r in caplog.records)
+
+
+def _msgs(caplog, mac):
+    return [r.getMessage() for r in caplog.records if mac in r.getMessage()]
+
+
+async def test_foreign_connect_and_disconnect_logged(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    c = env.make([dev(A, "Headphones")])
+    await c.start()
+    await settle()
+    env.bus.push(ConnectedChanged(A, True))
+    await settle()
+    env.bus.push(ConnectedChanged(A, False))
+    await settle()
+    msgs = _msgs(caplog, A)
+    assert msgs.count(f"{A} connected (not by this plugin)") == 1
+    assert msgs.count(f"{A} disconnected") == 1
+
+
+async def test_input_only_connect_events_not_logged(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    c = env.make([dev(D, "Gamepad", HID)])
+    await c.start()
+    await settle()
+    env.bus.push(ConnectedChanged(D, True))
+    env.bus.push(ConnectedChanged(D, False))
+    await settle()
+    assert not any("not by this plugin" in m or "disconnected" in m for m in _msgs(caplog, D))
+
+
+async def test_own_connect_event_after_success_not_duplicated(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    await c.start()
+    await settle()
+    msgs = _msgs(caplog, A)
+    assert msgs.count(f"connected {A}") == 1
+    assert not any("not by this plugin" in m for m in msgs)
+    env.bus.push(ConnectedChanged(A, True))
+    await settle()
+    assert not any("not by this plugin" in m for m in _msgs(caplog, A))
+
+
+async def test_own_connect_event_before_success_not_duplicated(env, caplog):
+    caplog.set_level(logging.INFO, logger="btac")
+    c = env.make([dev(A, "Headphones")], settings=Settings(devices={A: marked()}))
+    env.bus.connect_gate = asyncio.Event()
+    await c.start()
+    await settle()
+    env.bus.push(ConnectedChanged(A, True))  # event first, Connect still pending
+    await settle()
+    env.bus.connect_gate.set()
+    await settle()
+    msgs = _msgs(caplog, A)
+    assert msgs.count(f"connected {A}") == 1
+    assert not any("not by this plugin" in m for m in msgs)
 
 
 async def test_direct_connected_event_during_failed_attempt(env, caplog):

@@ -131,6 +131,9 @@ class Controller:
         self._powered = False
         self._devices: dict[str, BtDevice] = {}
         self._connected: set[str] = set()
+        # macs whose Connect() the plugin is awaiting: their ConnectedChanged is
+        # not logged as foreign, the connect path logs the outcome itself
+        self._own_connecting: set[str] = set()
         self._active_profile: dict[str, str | None] = {}
         self._game = False  # game running (value from the frontend)
         # what the scheduler sees: game running AND at least one BT input connected
@@ -584,11 +587,16 @@ class Controller:
                 return
             self._gen += 1
             if ev.connected:
+                if (mac in self._listed() and mac not in self._connected
+                        and mac not in self._own_connecting):
+                    log.info("%s connected (not by this plugin)", mac)
                 self._connected.add(mac)
                 if self._is_audio(mac):
                     self._active_profile[mac] = None
                     self._spawn(self._on_audio_connected(mac))
             else:
+                if mac in self._listed():
+                    log.info("%s disconnected", mac)
                 self._connected.discard(mac)
                 self._active_profile.pop(mac, None)
             self._sync_game()
@@ -675,6 +683,7 @@ class Controller:
         await self._emit_if_changed()
 
     async def _connect(self, mac: str) -> None:
+        self._own_connecting.add(mac)
         try:
             await self._bus.connect(mac, timeout=CONNECT_TIMEOUT)
         except BusClosed:
@@ -682,6 +691,8 @@ class Controller:
         except BluezError as e:
             log.warning("connect %s failed: %s", mac, e)
             return
+        finally:
+            self._own_connecting.discard(mac)
         log.info("connected %s", mac)
         self._mark_connected(mac)
 
@@ -698,6 +709,7 @@ class Controller:
         await self._emit_if_changed()
         started = self._clock()
         log.debug("direct attempt %s: Connect started", mac)
+        self._own_connecting.add(mac)
         try:
             await self._bounded(self._bus.connect(mac, timeout=DIRECT_CONNECT_TIMEOUT),
                                 DIRECT_ATTEMPT_TIMEOUT)
@@ -716,7 +728,8 @@ class Controller:
                     self._mark_connected(mac)
             elif "InProgress" in str(e):
                 # a previous Connect (or the device itself) is still at it
-                log.debug("connect to %s already in progress", mac)
+                log.info("%s: a connection is already in progress "
+                         "(BlueZ or the device)", mac)
             else:
                 # the device is off, out of range or connected elsewhere:
                 # expected. A ConnectedChanged already handled counts as
@@ -726,6 +739,7 @@ class Controller:
             return
         finally:
             self._attempting = False
+            self._own_connecting.discard(mac)
         log.debug("direct attempt %s: Connect returned after %.1f s",
                   mac, self._clock() - started)
         log.info("connected %s", mac)
